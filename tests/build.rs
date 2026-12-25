@@ -4,7 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-struct Ws(PathBuf);
+struct Ws {
+    root: PathBuf,
+    /// Cargo turns this off by itself when it runs in CI.
+    incremental: bool,
+}
 
 struct Built {
     ok: bool,
@@ -36,7 +40,10 @@ impl Ws {
             .join("build")
             .join(name);
         let _ = fs::remove_dir_all(&root);
-        let ws = Self(root);
+        let ws = Self {
+            root,
+            incremental: true,
+        };
         let package = |name: &str, more: &str| {
             format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{more}")
         };
@@ -91,13 +98,13 @@ impl Ws {
     }
 
     fn write(&self, file: &str, text: &str) {
-        let path = self.0.join(file);
+        let path = self.root.join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
 
     fn edit(&self, file: &str, from: &str, to: &str) {
-        let text = fs::read_to_string(self.0.join(file)).unwrap();
+        let text = fs::read_to_string(self.root.join(file)).unwrap();
         assert!(text.contains(from), "{from} not in {file}");
         self.write(file, &text.replace(from, to));
     }
@@ -112,9 +119,13 @@ impl Ws {
         };
         let dir = if fast { "target/fast" } else { "target/plain" };
         let out = cmd
-            .current_dir(&self.0)
+            .current_dir(&self.root)
             .args(args)
             .args(["--target-dir", dir])
+            .env(
+                "CARGO_INCREMENTAL",
+                if self.incremental { "1" } else { "0" },
+            )
             .output()
             .unwrap();
         Built {
@@ -124,7 +135,7 @@ impl Ws {
     }
 
     fn output(&self, dir: &str) -> String {
-        let out = Command::new(self.0.join(dir).join("debug/app"))
+        let out = Command::new(self.root.join(dir).join("debug/app"))
             .output()
             .unwrap();
         assert!(out.status.success());
@@ -148,7 +159,21 @@ impl Ws {
 
 #[test]
 fn programs_match_after_every_kind_of_edit() {
-    let ws = Ws::new("edits");
+    every_kind_of_edit(Ws::new("edits"));
+}
+
+#[test]
+fn programs_match_without_incremental_compilation() {
+    let mut ws = Ws::new("edits-not-incremental");
+    ws.incremental = false;
+    every_kind_of_edit(ws);
+}
+
+/// Without incremental compilation a small crate is a single object file. The
+/// proc macro then contains all of `corelib`, changes with it, and `mid` has to
+/// be compiled again. So only the incremental run must skip something.
+fn every_kind_of_edit(ws: Ws) {
+    let skipped = |b: Built| b.skipped() || !ws.incremental;
     ws.same("first build");
     // The macro runs `plain` at build time, so this must reach `mid` too.
     ws.same("nothing");
@@ -161,9 +186,9 @@ fn programs_match_after_every_kind_of_edit() {
         "{ 7 }",
         "{ let mut v = vec![1u64];\n v.push(2);\n v.len() as u32 }",
     );
-    assert!(ws.same("plain body, other file, more lines").skipped());
+    assert!(skipped(ws.same("plain body, other file, more lines")));
     ws.edit("core/src/lib.rs", "drop {}", "dropped {}");
-    assert!(ws.same("Drop body").skipped());
+    assert!(skipped(ws.same("Drop body")));
 
     ws.edit(
         "core/src/lib.rs",
@@ -179,7 +204,7 @@ fn programs_match_after_every_kind_of_edit() {
         "fn extra() -> u8 { 1 }\npub fn",
     );
     ws.edit("core/src/part.rs", "v.len()", "extra(); v.len()");
-    assert!(ws.same("another private helper").skipped());
+    assert!(skipped(ws.same("another private helper")));
 
     for (from, to) in [
         ("+ 10", "+ 20"),

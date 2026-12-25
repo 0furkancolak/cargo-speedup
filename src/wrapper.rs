@@ -93,6 +93,16 @@ struct Unit {
     state_file: PathBuf,
 }
 
+/// Unstable flags (`-Z name` or `-Zname`) that let other crates see bodies of
+/// ordinary functions even without optimization.
+const SHARES_BODIES: &[&str] = &[
+    "always-encode-mir",
+    "cross-crate-inline-threshold",
+    "hint-mostly-unused",
+    "inline-mir",
+    "mir-opt-level",
+];
+
 impl Unit {
     fn parse(args: &[&str]) -> Option<Self> {
         let (mut name, mut out_dir, mut extra) = (None, None, "");
@@ -127,6 +137,8 @@ impl Unit {
                     Some(("split-debuginfo", v)) => can_freeze &= v == "off",
                     _ => {}
                 },
+                "-O" => can_freeze = false,
+                _ if SHARES_BODIES.iter().any(|f| arg.contains(f)) => can_freeze = false,
                 _ if flag.starts_with('@') || flag == "--print" || flag == "-" => return None,
                 _ => {}
             }
@@ -619,4 +631,40 @@ fn thaw(unit: &Unit) -> bool {
         let _ = fs::remove_file(state);
     }
     !frozen.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_is_only_kept_for_unoptimized_crates() {
+        let dir = std::env::temp_dir().join(format!("speedup-unit-{}", std::process::id()));
+        fs::create_dir_all(dir.join("deps")).unwrap();
+        fs::write(dir.join("CACHEDIR.TAG"), "").unwrap();
+        let out = dir.join("deps").display().to_string();
+        let can_freeze = |more: &str| {
+            let base = format!("rustc --crate-name a --crate-type lib --emit=metadata,link {more}");
+            let mut args: Vec<&str> = base.split_whitespace().collect();
+            args.extend(["--out-dir", &out]);
+            Unit::parse(&args).unwrap().can_freeze
+        };
+        assert_eq!(
+            can_freeze("-C opt-level=0 -C debuginfo=2"),
+            cfg!(target_os = "linux")
+        );
+        for flags in [
+            "-C opt-level=1",
+            "-Copt-level=s",
+            "-O",
+            "-Zinline-mir",
+            "-Z inline-mir=yes",
+            "-Zmir-opt-level=2",
+            "-C lto=thin",
+            "-C split-debuginfo=unpacked",
+        ] {
+            assert!(!can_freeze(flags), "{flags}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

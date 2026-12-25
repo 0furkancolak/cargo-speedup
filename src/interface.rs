@@ -175,7 +175,8 @@ fn strip_fn(attrs: &mut Vec<Attribute>, sig: &Signature, block: &mut Block) {
         || sig.constness.is_some()
         || sig.asyncness.is_some()
         || is_generic(&sig.generics)
-        || mentions(sig.to_token_stream(), &["impl"])
+        // On some targets rustc shares all functions with these float types.
+        || mentions(sig.to_token_stream(), &["impl", "f16", "f128"])
         || leaks(block);
     if !visible {
         block.stmts.clear();
@@ -320,6 +321,7 @@ mod tests {
             "pub fn f<const N: usize>() -> u32 { 1 + 1 }",
             "pub fn f(x: impl Clone) -> u32 { 1 + 1 }",
             "pub fn f() -> impl Copy { 1 + 1 }",
+            "pub fn f(x: f16) -> u32 { 1 + 1 }",
             "pub fn f() -> Box<S<impl Copy>> { 1 + 1 }",
             "pub async fn f() -> u32 { 1 + 1 }",
             "pub const fn f() -> u32 { 1 + 1 }",
