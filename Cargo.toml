@@ -1,0 +1,16 @@
+[package]
+name = "cargo-speedup"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Tries compile-time settings on your own project, measures them, and keeps only the ones that help"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+blake3 = { version = "1", features = ["pure"] }
+proc-macro2 = "1"
+quote = "1"
+serde_json = "1"
+syn = { version = "2", features = ["full", "visit"] }
+toml_edit = "0.22"
