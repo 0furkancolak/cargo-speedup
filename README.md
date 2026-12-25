@@ -15,24 +15,61 @@ cargo speedup build
 
 `check`, `run` ve `test` de aynı şekilde çalışır. Stable Rust yeterlidir.
 
+Neyin derlendiğini, neyin atlandığını ve nedenini görmek için `--explain` ekleyin:
+
+```text
+$ cargo speedup build --explain
+  compiled core_lib                   0.1s  no other crate can see the change
+  built    app                        0.1s  contains code of its dependencies
+  skipped  parser                           nothing it uses changed
+  skipped  search                           nothing it uses changed
+```
+
+### Canlı gösterim
+
+```bash
+./demo.sh
+```
+
+Küçük bir workspace üretir, dört farklı düzenleme yapar ve her birini hem `cargo build` hem `cargo speedup build` ile derler. Süreleri, kararların nedenlerini ve iki programın aynı çıktıyı verdiğini gösterir. Yaklaşık bir dakika sürer.
+
 ### Sonuçlar
 
-rust-analyzer (37 crate), 4 çekirdekli Linux, Rust 1.101. Medyan, 2-3 tekrar:
+rust-analyzer, 4 çekirdekli Linux, Rust 1.101, `cargo build --bin rust-analyzer`. Medyan, 3 tekrar:
 
-| Düzenleme | `cargo build` | `cargo speedup build` |
-|---|---|---|
-| `syntax`: fonksiyon gövdesi | 18,0 sn | 3,7 sn |
-| `syntax`: yeni private fonksiyon | 19,0 sn | 3,2 sn |
-| `base-db`: fonksiyon gövdesi | 17,4 sn | 2,4 sn |
-| `ide-db`: fonksiyon gövdesi | 8,7 sn | 3,8 sn |
+| Düzenleme | `cargo build` | `cargo speedup build` | Kazanç |
+|---|---|---|---|
+| `syntax`: fonksiyon gövdesi | 17,6 sn | 2,6 sn | %85 |
+| `syntax`: yeni private fonksiyon | 18,6 sn | 3,1 sn | %84 |
+| `syntax`: yeni private `struct`, `use`, `const` ve fonksiyon | 25,5 sn | 3,4 sn | %87 |
+| `base-db`: fonksiyon gövdesi | 17,3 sn | 2,3 sn | %87 |
+| `hir-ty` (en büyük crate): fonksiyon gövdesi | 14,9 sn | 7,3 sn | %51 |
 
-**Her değişiklikte kazandırmaz.** Gerçek commit'ler bütün olarak derlendiğinde (rust-analyzer'da 6, ripgrep'te 15 commit) toplam süre %4-6 *uzadı*, çünkü commit'lerin çoğu en az bir ortak arayüzü değiştiriyor. Kazanç, küçük düzenle-derle-dene adımlarındadır. Tek crate'li projelerde fayda beklemeyin.
+**Her değişiklikte kazandırmaz.** Ardışık 16 gerçek commit bütün olarak derlendiğinde toplam 459 sn yerine 424 sn sürdü (%8), çünkü çoğu ortak bir arayüzü gerçekten değiştiriyor. Tek tek bakınca fark, 18,5 → 3,7 sn ile ölçüm gürültüsü (±%15) arasında değişiyor. Asıl kazanç küçük düzenle-derle-dene adımlarındadır. Tek crate'li projelerde fayda beklemeyin.
+
+Doğruluk: yukarıdaki bütün derlemelerde ve ripgrep'in 40 commit'inde iki programın denenen komutlardaki çıktısı aynıydı. ripgrep'in kendi testleri de araçla derlenince geçti.
 
 ### Nasıl çalışır?
 
-Cargo, bir crate değişince ona bağlı bütün crate'leri yeniden derler. Oysa bağlı crate'ler çoğu fonksiyonun yalnızca imzasını görür. Araç kaynak kodu ayrıştırır. Değişiklik dışarıdan görünmüyorsa o crate'i derler ama eski metadata'sını korur, bağlı crate'leri atlar ve programı yeniden linkler.
+Cargo, bir crate değişince ona bağlı bütün crate'leri yeniden derler. Oysa bağlı crate'ler çoğu fonksiyonun yalnızca imzasını görür.
 
-Şunlar değişirse normal derleme yapılır: imzalar, tipler, `pub` öğeler, `use` satırları, generic / `const` / `async` / `#[inline]` fonksiyonlar, `-> impl Trait`, trait'lerin varsayılan metotları, makrolar, tanınmayan attribute'lar.
+```mermaid
+flowchart TD
+    A[Cargo bir crate için rustc çağırır] --> B{Crate'in kaynağı veya<br>kullandığı metadata değişti mi?}
+    B -- Hayır --> C[Atla: önceki çıktıyı kullan]
+    B -- "Yalnızca kaynağı" --> D{Değişikliği başka<br>crate'ler görebilir mi?}
+    D -- Hayır --> E[Derle, ama eski metadata'yı koru]
+    E --> C2[Üstteki crate'ler değişiklik görmez, atlanır]
+    D -- Evet --> F[Normal derle]
+    B -- "Kullandığı metadata" --> F
+    C2 --> G[Program her zaman yeniden linklenir]
+    F --> G
+```
+
+"Görebilir mi?" sorusunu yanıtlamak için araç, kaynağın eski ve yeni halini ayrıştırıp karşılaştırır:
+
+- **Görünmez:** sıradan fonksiyon gövdeleri, testler, belge yorumları, dışarıdan ulaşılamayan private fonksiyonlar, tipler, sabitler ve `use` satırları.
+- **Görünür:** imzalar, `pub` öğeler, generic / `const` / `async` / `#[inline]` fonksiyonlar, `-> impl Trait`, trait'lerin varsayılan metotları, makrolar, tanınmayan attribute'lar. Bunların adını andığı private öğeler de görünür sayılır. Emin olunamayan her şey buraya girer.
 
 ### Bilinmesi gerekenler
 
@@ -43,6 +80,7 @@ Cargo, bir crate değişince ona bağlı bütün crate'leri yeniden derler. Oysa
 - Linux, macOS ve Windows'ta çalışır, testler üçünde de koşar. Yukarıdaki süreler Linux'tandır. macOS ve Windows'ta yalnızca ripgrep ile denendi: çıktılar aynıydı, kazanç küçüktü (proje zaten 1-3 saniyede derleniyor).
 - Düzenlenen crate'i kullanan bir proc macro varsa, o makroyu kullanan crate'ler de yeniden derlenebilir. macOS ve Windows'ta bu hep olur, çünkü linker her dosyaya yeni bir kimlik yazar.
 - Yalnızca `opt-level = 0` crate'lerde tam çalışır. Workspace üyesi olmayan bağımlılıklara dokunmaz.
+- Private bir `use` ile gelen trait, adı da geçiyorsa, görünür generic bir gövdedeki metot çağrısının anlamını kuramsal olarak değiştirebilir. Araç bunu fark etmez.
 - `RUSTC_WORKSPACE_WRAPPER` ile birlikte kullanılamaz. Normal `cargo build` ile dönüşümlü kullanınca workspace crate'leri iki kez derlenir.
 
 ## Ayarları denemek

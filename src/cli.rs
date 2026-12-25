@@ -2,10 +2,11 @@ use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 
 pub const HELP: &str = "\
-Usage: cargo speedup <build|check|run|test> [CARGO ARGS]
+Usage: cargo speedup <build|check|run|test> [--explain] [CARGO ARGS]
 
 Like the Cargo command, but does not recompile the crates above an edited one
-when the edit cannot affect them.
+when the edit cannot affect them. With --explain, shows what was compiled, what
+was skipped, and why.
 
 Usage: cargo speedup [OPTIONS] [-- <CARGO ARGS>]
        cargo speedup apply        Write the last result to your project

@@ -3,6 +3,7 @@
 use crate::project::cargo;
 use crate::wrapper::LOG;
 use anyhow::{Result, bail};
+use std::fmt::Write;
 use std::fs;
 
 pub fn run(args: &[String]) -> Result<i32> {
@@ -14,12 +15,13 @@ pub fn run(args: &[String]) -> Result<i32> {
             bail!("{var} is already set; only one workspace wrapper can be used");
         }
     }
+    let (explain, args) = take_explain(args);
     let log = std::env::temp_dir().join(format!("cargo-speedup-{}.log", std::process::id()));
     let mut code = 1;
     for attempt in 0..2 {
         let _ = fs::remove_file(&log);
         let status = cargo()
-            .args(args)
+            .args(&args)
             .env("RUSTC_WORKSPACE_WRAPPER", std::env::current_exe()?)
             .env(LOG, &log)
             .status()?;
@@ -30,12 +32,91 @@ pub fn run(args: &[String]) -> Result<i32> {
             eprintln!("cargo-speedup: a full rebuild is needed after all; retrying");
             continue;
         }
-        let count = |what: &str| text.lines().filter(|l| l.starts_with(what)).count();
-        let reused = count("reused ");
-        if reused > 0 {
-            eprintln!("cargo-speedup: skipped {reused} crates that the change cannot affect");
-        }
+        eprint!("{}", report(&text, explain));
         break;
     }
     Ok(code)
+}
+
+/// `--explain` is ours, unless it comes after `--`.
+fn take_explain(args: &[String]) -> (bool, Vec<String>) {
+    let ours = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut rest = args.to_vec();
+    match args[..ours].iter().position(|a| a == "--explain") {
+        Some(i) => {
+            rest.remove(i);
+            (true, rest)
+        }
+        None => (false, rest),
+    }
+}
+
+fn report(log: &str, explain: bool) -> String {
+    let entries: Vec<[&str; 4]> = log
+        .lines()
+        .filter_map(|l| {
+            let mut parts = l.splitn(4, '\t');
+            Some([parts.next()?, parts.next()?, parts.next()?, parts.next()?])
+        })
+        .collect();
+    let seconds = |ms: &str| ms.parse::<f64>().unwrap_or(0.0) / 1000.0;
+    let mut out = String::new();
+    if explain {
+        for [what, name, ms, why] in entries.iter().filter(|e| e[0] != "reused") {
+            let what = if *what == "linked" {
+                "built"
+            } else {
+                "compiled"
+            };
+            let _ = writeln!(out, "  {what:<9}{name:<24}{:>6.1}s  {why}", seconds(ms));
+        }
+    }
+    let skipped: Vec<_> = entries.iter().filter(|e| e[0] == "reused").collect();
+    if skipped.is_empty() {
+        return out;
+    }
+    if explain {
+        for [_, name, ..] in &skipped {
+            let _ = writeln!(
+                out,
+                "  skipped  {name:<24}{:>7}  nothing it uses changed",
+                ""
+            );
+        }
+    }
+    let (n, s) = (skipped.len(), if skipped.len() == 1 { "" } else { "s" });
+    let _ = writeln!(
+        out,
+        "cargo-speedup: skipped {n} crate{s} that the change cannot affect"
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explain_is_only_taken_before_the_separator() {
+        let split = |s: &str| {
+            let args: Vec<_> = s.split_whitespace().map(String::from).collect();
+            let (e, rest) = take_explain(&args);
+            (e, rest.join(" "))
+        };
+        assert_eq!(split("run --explain -p a"), (true, "run -p a".into()));
+        assert_eq!(
+            split("run -- --explain"),
+            (false, "run -- --explain".into())
+        );
+    }
+
+    #[test]
+    fn reports_what_happened() {
+        let log = "hidden\tcore\t1200\tprivate\nreused\tmid\t0\t\nlinked\tapp\t300\tx\n";
+        let short = report(log, false);
+        assert!(short.starts_with("cargo-speedup: skipped 1 crate that"));
+        let long = report(log, true);
+        assert!(long.contains("core") && long.contains("private") && long.contains("skipped  mid"));
+        assert_eq!(report("compiled\ta\t1\tx\n", false), "");
+    }
 }

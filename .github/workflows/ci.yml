@@ -41,3 +41,6 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
       - run: cargo test --locked
+      # Shows in the log what is skipped and why; fails if the programs differ.
+      - run: ./demo.sh
+        shell: bash

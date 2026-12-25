@@ -54,23 +54,26 @@ fn run(args: &[OsString]) -> Result<i32> {
         return link(args, &unit);
     }
     // An error here comes before anything was compiled, so rustc can take over.
-    let Ok(now) = Inputs::read(&unit) else {
+    let old = State::load(&unit);
+    let Ok(now) = Inputs::read(&unit, old.as_ref()) else {
         return plain(args);
     };
-    if let Some(old) = State::load(&unit) {
-        if old.common == now.common && old.same_files() && unit.outputs_intact(&old.outputs) {
-            return reuse(&unit, &old);
-        }
-        if unit.can_freeze
-            && old.common == now.common
-            && unit.outputs_intact(&old.outputs)
-            && let Some(files) = old.same_interface()
-            && let Some(rlib) = unit.read_kept_rlib()
-        {
-            return freeze(args, &unit, &old, files, &rlib);
-        }
-    }
-    compile(args, &unit, &now)
+    let why = match &old {
+        None if unit.state_file.is_file() => "a variable it reads with `env!` changed".into(),
+        None => "first build with cargo-speedup".to_string(),
+        Some(old) if old.common != now.common || !old.same_externs(&now) => old.what_differs(&now),
+        Some(old) if !unit.outputs_intact(&old.outputs) => "its output is missing".into(),
+        Some(old) if old.same_files() => return reuse(&unit, old, &now),
+        Some(_) if !unit.can_freeze => "edited, and optimized or built with special flags".into(),
+        Some(old) => match old.visible_change(&unit) {
+            Err(why) => why,
+            Ok(files) => match unit.read_kept_rlib() {
+                Some(rlib) => return freeze(args, &unit, &now, files, &rlib),
+                None => "its .rlib is missing".into(),
+            },
+        },
+    };
+    compile(args, &unit, &now, &why)
 }
 
 fn plain(args: &[OsString]) -> Result<i32> {
@@ -208,6 +211,11 @@ impl Unit {
             .filter(|r| rlib::supported(r))
     }
 
+    /// The source files as they were compiled.
+    fn snapshot(&self) -> PathBuf {
+        self.state_file.with_extension("src")
+    }
+
     fn output_files(&self) -> Vec<PathBuf> {
         let mut files = vec![self.output("rmeta"), self.dep_info()];
         if self.links {
@@ -253,10 +261,33 @@ fn hash_file(p: &Path) -> Result<String> {
 /// Everything but the crate's own source files.
 struct Inputs {
     common: String,
+    externs: BTreeMap<String, Extern>,
+}
+
+/// What a unit sees of a dependency.
+#[derive(Clone, PartialEq)]
+struct Extern {
+    /// Size and time, to avoid reading the many that never change.
+    stamp: String,
+    hash: String,
+}
+
+impl Extern {
+    fn read(path: &Path, known: Option<&Self>) -> Result<Self> {
+        let meta = fs::metadata(path).with_context(|| path.display().to_string())?;
+        let time = meta.modified()?;
+        let age = time.duration_since(UNIX_EPOCH)?.as_nanos();
+        let stamp = format!("{} {age}", meta.len());
+        if let Some(known) = known.filter(|k| k.stamp == stamp) {
+            return Ok(known.clone());
+        }
+        let hash = hash_file(path)?;
+        Ok(Self { stamp, hash })
+    }
 }
 
 impl Inputs {
-    fn read(unit: &Unit) -> Result<Self> {
+    fn read(unit: &Unit, old: Option<&State>) -> Result<Self> {
         let mut h = blake3::Hasher::new();
         let mut add = |s: &str| {
             h.update(&(s.len() as u64).to_le_bytes());
@@ -286,6 +317,7 @@ impl Inputs {
             add(&k);
             add(&v.to_string_lossy());
         }
+        let mut externs = BTreeMap::new();
         for path in &unit.externs {
             // A library's metadata is all that its users see while compiling.
             let meta = path.with_extension("rmeta");
@@ -294,10 +326,13 @@ impl Inputs {
             } else {
                 path
             };
-            add(&hash_file(seen)?);
+            let key = seen.display().to_string();
+            let known = old.and_then(|o| o.externs.get(&key));
+            externs.insert(key, Extern::read(seen, known)?);
         }
         Ok(Self {
             common: h.finalize().to_string(),
+            externs,
         })
     }
 }
@@ -322,12 +357,25 @@ fn hash_files(files: &Files) -> Sources {
         .collect()
 }
 
+fn save_snapshot(unit: &Unit, files: &Files) -> Result<()> {
+    let text: BTreeMap<_, _> = files
+        .iter()
+        .filter(|(p, _)| p.ends_with(".rs"))
+        .filter_map(|(p, b)| Some((p, std::str::from_utf8(b).ok()?)))
+        .collect();
+    if let Some(dir) = unit.snapshot().parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(unit.snapshot(), serde_json::to_vec(&text)?)?;
+    Ok(())
+}
+
 /// What the last successful compilation of a unit saw and said.
+#[derive(Clone)]
 struct State {
     common: String,
     sources: Sources,
-    /// Equal hashes mean that no other crate can see a difference.
-    interface: String,
+    externs: BTreeMap<String, Extern>,
     /// Variables read with `env!`.
     env: BTreeMap<String, Option<String>>,
     outputs: Vec<String>,
@@ -347,7 +395,14 @@ impl State {
                 .iter()
                 .map(|(k, s)| Some((k.clone(), text(s)?)))
                 .collect::<Option<_>>()?,
-            interface: text(&v["interface"])?,
+            externs: v["externs"]
+                .as_object()?
+                .iter()
+                .map(|(k, e)| {
+                    let (stamp, hash) = (text(&e[0])?, text(&e[1])?);
+                    Some((k.clone(), Extern { stamp, hash }))
+                })
+                .collect::<Option<_>>()?,
             env: v["env"]
                 .as_object()?
                 .iter()
@@ -370,9 +425,14 @@ impl State {
     }
 
     fn save(&self, unit: &Unit) -> Result<()> {
+        let externs: BTreeMap<_, _> = self
+            .externs
+            .iter()
+            .map(|(k, e)| (k, [&e.stamp, &e.hash]))
+            .collect();
         let v = json!({
             "common": self.common, "sources": self.sources,
-            "interface": self.interface, "env": self.env,
+            "externs": externs, "env": self.env,
             "outputs": self.outputs, "messages": self.messages, "frozen": self.frozen,
             "rmeta": unit.output("rmeta"),
         });
@@ -390,10 +450,66 @@ impl State {
         read_files(self.sources.keys()).is_ok_and(|f| hash_files(&f) == self.sources)
     }
 
-    /// The current files, if they only differ in ways no other crate can see.
-    fn same_interface(&self) -> Option<Files> {
-        let files = read_files(self.sources.keys()).ok()?;
-        (interface::hash(&files) == self.interface).then_some(files)
+    /// The current files, if they only differ in ways no other crate can see,
+    /// or else what it can.
+    fn visible_change(&self, unit: &Unit) -> Result<Files, String> {
+        let gone = |_| "a source file is gone".to_string();
+        let files = read_files(self.sources.keys()).map_err(gone)?;
+        let before = self
+            .snapshot(unit, &files)
+            .ok_or("a file that is not code changed")?;
+        match interface::visible_change(&before, &files) {
+            None => Ok(files),
+            Some(what) => Err(format!("other crates can see a change: {what}")),
+        }
+    }
+
+    /// The files as last compiled. `None` if we no longer have some of them.
+    fn snapshot(&self, unit: &Unit, now: &Files) -> Option<Files> {
+        let kept: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(unit.snapshot()).ok()?).ok()?;
+        let hashes = hash_files(now);
+        let old = |(path, hash): (&String, &String)| {
+            let bytes = if hashes.get(path) == Some(hash) {
+                now[path].clone()
+            } else {
+                let text = kept.get(path)?.clone().into_bytes();
+                (blake3::hash(&text).to_string() == *hash).then_some(text)?
+            };
+            Some((path.clone(), bytes))
+        };
+        self.sources.iter().map(old).collect()
+    }
+
+    fn same_externs(&self, now: &Inputs) -> bool {
+        self.externs.len() == now.externs.len()
+            && self.externs.iter().all(|(path, e)| {
+                let new = now.externs.get(path);
+                new.is_some_and(|n| n.hash == e.hash)
+            })
+    }
+
+    fn what_differs(&self, now: &Inputs) -> String {
+        let changed: Vec<_> = now
+            .externs
+            .iter()
+            .filter(|(path, e)| self.externs.get(*path).is_none_or(|o| o.hash != e.hash))
+            .map(|(path, _)| {
+                let file = Path::new(path).file_stem().unwrap_or_default();
+                let file = file.to_string_lossy();
+                let name = file.strip_prefix("lib").unwrap_or(&file);
+                name.rsplit_once('-').map_or(name, |(n, _)| n).to_string()
+            })
+            .collect();
+        match changed.len() {
+            0 => "its flags or environment changed".into(),
+            1..=3 => format!("uses {}, which changed", changed.join(", ")),
+            n => format!(
+                "uses {} and {} more, which changed",
+                changed[..2].join(", "),
+                n - 2
+            ),
+        }
     }
 }
 
@@ -432,7 +548,7 @@ fn is_artifact(line: &str) -> bool {
 }
 
 /// Neither this crate nor what it sees of its dependencies changed.
-fn reuse(unit: &Unit, old: &State) -> Result<i32> {
+fn reuse(unit: &Unit, old: &State, now: &Inputs) -> Result<i32> {
     if unit.links {
         link_file(&unit.kept_rlib(), &unit.output("rlib"))?;
         touch(&unit.output("rlib"))?;
@@ -449,15 +565,75 @@ fn reuse(unit: &Unit, old: &State) -> Result<i32> {
     if unit.links {
         announce(&unit.output("rlib"), "link");
     }
-    log(&format!("reused {}", unit.name));
+    if old.externs != now.externs {
+        // Same contents, new times: no need to read them again next time.
+        let _ = State {
+            externs: now.externs.clone(),
+            ..old.clone()
+        }
+        .save(unit);
+    }
+    log(&format!("reused\t{}\t0\t", unit.name));
     Ok(0)
 }
 
+/// A directory for rustc's outputs, always the same for a unit.
+///
+/// Outputs with old metadata have to be put together before others may see
+/// them. But rustc's incremental cache depends on the path it writes to, and
+/// would be of little use if only some compilations went through here.
+struct Aside {
+    args: Vec<OsString>,
+    dir: PathBuf,
+}
+
+impl Aside {
+    fn new(args: &[OsString], unit: &Unit) -> Result<Self> {
+        let dir = unit.out_dir.join(format!("{}.speedup", unit.stem));
+        let mut args = args.to_vec();
+        let is_flag = |a: &OsString| a.to_str().is_some_and(|a| a.starts_with("--out-dir"));
+        let i = args.iter().position(is_flag).context("no --out-dir")?;
+        if args[i] == "--out-dir" {
+            *args.get_mut(i + 1).context("no --out-dir")? = dir.clone().into();
+        } else {
+            args[i] = format!("--out-dir={}", dir.to_str().context("odd out-dir")?).into();
+        }
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        Ok(Self { args, dir })
+    }
+
+    /// Puts an output where Cargo expects it and tells Cargo.
+    fn publish(&self, unit: &Unit, file: &Path, emit: &str) -> Result<()> {
+        let real = unit.out_dir.join(file.file_name().context("no name")?);
+        if emit == "dep-info" {
+            fs::write(&real, self.rename(unit, &fs::read_to_string(file)?)?)?;
+        } else {
+            // Not moved, as rustc may read it again.
+            link_file(file, &real)?;
+        }
+        announce(&real, emit);
+        Ok(())
+    }
+
+    fn rename(&self, unit: &Unit, dep_info: &str) -> Result<String> {
+        let dir = self.dir.to_str().context("odd out-dir")?;
+        Ok(dep_info.replace(dir, unit.out_dir.to_str().context("odd out-dir")?))
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// Runs rustc, passing its messages on as they come. Returns them as well.
+/// Takes what to do with outputs, given their path and kind.
 fn stream(
     program: &OsString,
     args: &[OsString],
-    show: impl Fn(&str) -> bool,
+    mut output: impl FnMut(&Path, &str) -> Result<()>,
 ) -> Result<(i32, Vec<String>)> {
     let mut child = Command::new(program)
         .args(args)
@@ -471,24 +647,45 @@ fn stream(
             .trim_end_matches(['\n', '\r'])
             .to_string();
         buf.clear();
-        if show(&line) {
+        if is_artifact(&line) {
+            let v: Json = serde_json::from_str(&line)?;
+            let path = v["artifact"].as_str().context("odd message")?;
+            output(Path::new(path), v["emit"].as_str().unwrap_or(""))?;
+        } else {
             eprintln!("{line}");
+            lines.push(line);
         }
-        lines.push(line);
     }
     Ok((child.wait()?.code().unwrap_or(1), lines))
 }
 
+fn pass_on(args: &[OsString]) -> Result<(i32, Vec<String>)> {
+    stream(&args[0], &args[1..], |file, emit| {
+        announce(file, emit);
+        Ok(())
+    })
+}
+
 /// An ordinary compilation, remembered for next time.
-fn compile(args: &[OsString], unit: &Unit, now: &Inputs) -> Result<i32> {
+fn compile(args: &[OsString], unit: &Unit, now: &Inputs, why: &str) -> Result<i32> {
+    let aside = unit
+        .can_freeze
+        .then(|| Aside::new(args, unit).ok())
+        .flatten();
     let started = SystemTime::now();
-    let (code, lines) = stream(&args[0], &args[1..], |_| true)?;
+    let (code, lines) = match &aside {
+        Some(a) => stream(&a.args[0], &a.args[1..], |file, emit| {
+            a.publish(unit, file, emit)
+        })?,
+        None => pass_on(args)?,
+    };
+    let millis = started.elapsed().unwrap_or_default().as_millis();
     if code == 0 {
         // Failing to remember only costs time later.
         let _ = fs::remove_file(&unit.state_file);
         let _ = remember(unit, now, lines, started);
     }
-    log(&format!("compiled {}", unit.name));
+    log(&format!("compiled\t{}\t{millis}\t{why}", unit.name));
     Ok(code)
 }
 
@@ -500,16 +697,17 @@ fn remember(unit: &Unit, now: &Inputs, lines: Vec<String>, started: SystemTime) 
         }
     }
     let files = read_files(&files)?;
+    save_snapshot(unit, &files)?;
     if unit.links {
         unit.keep_rlib()?;
     }
     State {
         common: now.common.clone(),
         sources: hash_files(&files),
-        interface: interface::hash(&files),
+        externs: now.externs.clone(),
         env,
         outputs: unit.output_marks()?,
-        messages: lines.into_iter().filter(|l| !is_artifact(l)).collect(),
+        messages: lines,
         frozen: false,
     }
     .save(unit)
@@ -519,58 +717,37 @@ fn remember(unit: &Unit, now: &Inputs, lines: Vec<String>, started: SystemTime) 
 fn freeze(
     args: &[OsString],
     unit: &Unit,
-    old: &State,
+    now: &Inputs,
     files: Files,
     old_rlib: &[u8],
 ) -> Result<i32> {
-    let tmp = unit.out_dir.join(format!("{}.speedup", unit.stem));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp)?;
+    let started = SystemTime::now();
+    let aside = Aside::new(args, unit)?;
     // The metadata is known already, so crates above can start right away.
     touch(&unit.output("rmeta"))?;
     announce(&unit.output("rmeta"), "metadata");
-
-    let mut args = args.to_vec();
-    let real = unit.out_dir.to_str().context("odd out-dir")?;
-    let mut replaced = false;
-    for i in 0..args.len() {
-        if args[i] == "--out-dir" && i + 1 < args.len() {
-            args[i + 1] = tmp.clone().into();
-            replaced = true;
-        } else if args[i]
-            .to_str()
-            .is_some_and(|a| a.starts_with("--out-dir="))
-        {
-            args[i] = format!("--out-dir={}", tmp.display()).into();
-            replaced = true;
-        }
-    }
-    let result = if replaced {
-        frozen_compile(&args, unit, old, files, &tmp, real, old_rlib)
-    } else {
-        Err(anyhow::anyhow!("no --out-dir"))
-    };
-    let _ = fs::remove_dir_all(&tmp);
-    log(&format!("body-only {}", unit.name));
+    let result = frozen_compile(&aside, unit, now, files, old_rlib);
+    let millis = started.elapsed().unwrap_or_default().as_millis();
+    log(&format!(
+        "hidden\t{}\t{millis}\tno other crate can see the change",
+        unit.name
+    ));
     result
 }
 
 fn frozen_compile(
-    args: &[OsString],
+    aside: &Aside,
     unit: &Unit,
-    old: &State,
+    now: &Inputs,
     files: Files,
-    tmp: &Path,
-    real: &str,
     old_rlib: &[u8],
 ) -> Result<i32> {
-    let (code, lines) = stream(&args[0], &args[1..], |l| !is_artifact(l))?;
+    let (code, lines) = stream(&aside.args[0], &aside.args[1..], |_, _| Ok(()))?;
     if code != 0 {
         return Ok(code);
     }
-    let tmp_name = tmp.to_str().context("odd path")?;
     let dep_name = unit.dep_info();
-    let dep_info = fs::read_to_string(tmp.join(dep_name.file_name().context("no name")?))?;
+    let dep_info = fs::read_to_string(aside.dir.join(dep_name.file_name().context("no name")?))?;
     let (listed, env) = parse_dep_info(&dep_info);
     let compiled = read_files(&listed)?;
     for (path, bytes) in &compiled {
@@ -584,23 +761,24 @@ fn frozen_compile(
     fs::remove_file(&unit.state_file)?;
     if unit.links {
         let rlib = unit.output("rlib");
-        let new = fs::read(tmp.join(rlib.file_name().context("no name")?))?;
+        let new = fs::read(aside.dir.join(rlib.file_name().context("no name")?))?;
         let merged = rlib::with_metadata_of(&new, old_rlib)?;
-        let part = tmp.join("merged");
+        let part = aside.dir.join("merged");
         fs::write(&part, merged)?;
         fs::rename(part, &rlib)?;
         unit.keep_rlib()?;
         announce(&rlib, "link");
     }
-    fs::write(&dep_name, dep_info.replace(tmp_name, real))?;
+    save_snapshot(unit, &compiled)?;
+    fs::write(&dep_name, aside.rename(unit, &dep_info)?)?;
     announce(&dep_name, "dep-info");
     State {
-        common: old.common.clone(),
+        common: now.common.clone(),
         sources: hash_files(&compiled),
-        interface: interface::hash(&compiled),
+        externs: now.externs.clone(),
         env,
         outputs: unit.output_marks()?,
-        messages: lines.into_iter().filter(|l| !is_artifact(l)).collect(),
+        messages: lines,
         frozen: true,
     }
     .save(unit)?;
@@ -625,7 +803,13 @@ fn link(args: &[OsString], unit: &Unit) -> Result<i32> {
         // otherwise, and would then fail only when loaded.
         args.push("-Clink-arg=-Wl,-z,defs".into());
     }
-    let (code, lines) = stream(&args[0], &args[1..], |_| true)?;
+    let started = SystemTime::now();
+    let (code, lines) = pass_on(&args)?;
+    let millis = started.elapsed().unwrap_or_default().as_millis();
+    log(&format!(
+        "linked\t{}\t{millis}\tcontains code of its dependencies",
+        unit.name
+    ));
     // Old metadata may promise an instance of a generic function that the new
     // code no longer contains. Rare, and the linker notices.
     let missing = |l: &String| UNDEFINED.iter().any(|u| l.contains(u));

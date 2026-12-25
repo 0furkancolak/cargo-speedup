@@ -219,6 +219,32 @@ fn every_kind_of_edit(ws: Ws) {
     ws.edit("core/src/part.rs", "v.len()", "extra(); v.len()");
     assert!(ws.same("another private helper").skipped());
 
+    // Appended, so that the numbers rustc gives to other impls stay the same.
+    let private = "use std::collections::BTreeMap;\nconst START: u32 = 40;\n\
+                   #[derive(Clone, Debug)] struct Count(BTreeMap<u32, u32>);\n\
+                   impl Count { pub fn sum(&self) -> u32 { self.0.values().sum() } }\n\
+                   impl Drop for Count { fn drop(&mut self) { println!(\"count\"); } }\n";
+    let part = fs::read_to_string(ws.root.join("core/src/part.rs")).unwrap();
+    ws.write("core/src/part.rs", &format!("{part}{private}"));
+    ws.edit(
+        "core/src/part.rs",
+        "extra();",
+        "println!(\"{}\", Count(BTreeMap::from([(1, START)])).clone().sum());",
+    );
+    assert!(ws.same("private types and values").skipped());
+    assert!(ws.output("target/fast").contains("count"));
+    ws.edit("core/src/part.rs", "u32 = 40", "u32 = 41");
+    assert!(ws.same("private constant").skipped());
+    assert!(ws.output("target/fast").contains("41"));
+    // Before the impls of `P`, whose functions get new names from this.
+    ws.edit(
+        "core/src/lib.rs",
+        "pub struct P(",
+        "struct Z; impl Z { fn z(&self) {} }\npub struct P(",
+    );
+    let shifted = ws.same("private impl before a public one");
+    assert!(!shifted.log.contains("retrying"), "{}", shifted.log);
+
     for (from, to) in [
         ("+ 10", "+ 20"),
         ("{ 100 }", "{ 200 }"),
@@ -272,6 +298,25 @@ fn errors_are_reported_and_do_not_lose_the_gain() {
     }
     ws.edit("core/src/part.rs", "{ \"x\" }", "{ 9 }");
     assert!(ws.same("fixed").skipped());
+
+    ws.edit("core/src/part.rs", "{ 9 }", "{ 10 }");
+    let log = ws.cargo(true, &["build", "--explain"]).log;
+    for line in [
+        "corelib",
+        "no other crate can see the change",
+        "skipped  side",
+        "built    app",
+    ] {
+        assert!(log.contains(line), "{line} not in: {log}");
+    }
+    ws.edit("core/src/part.rs", "-> u32", "-> u64");
+    let log = ws.cargo(true, &["build", "--explain"]).log;
+    assert!(
+        log.contains("other crates can see a change: fn part in part.rs"),
+        "{log}"
+    );
+    assert!(log.contains("uses corelib, which changed"), "{log}");
+    ws.edit("core/src/part.rs", "-> u64", "-> u32");
 
     ws.edit("core/src/part.rs", "part()", "renamed()");
     let fast = ws.cargo(true, &["build"]);
