@@ -1,0 +1,15 @@
+syntax: body                 plain  18053 ms  fast   3254 ms  output same  skipped 23  retries 0
+syntax: body                 plain  18269 ms  fast   3113 ms  output same  skipped 23  retries 0
+syntax: body                 plain  17931 ms  fast   2870 ms  output same  skipped 23  retries 0
+syntax: private fn           plain  17172 ms  fast   2916 ms  output same  skipped 23  retries 0
+syntax: private fn           plain  16893 ms  fast   2760 ms  output same  skipped 23  retries 0
+syntax: private fn           plain  17375 ms  fast   2751 ms  output same  skipped 23  retries 0
+syntax: private items        plain  23010 ms  fast   3031 ms  output same  skipped 23  retries 0
+syntax: private items        plain  22714 ms  fast   2828 ms  output same  skipped 23  retries 0
+syntax: private items        plain  22982 ms  fast   3204 ms  output same  skipped 23  retries 0
+base-db: body                plain  15652 ms  fast   2077 ms  output same  skipped 16  retries 0
+base-db: body                plain  15795 ms  fast   1955 ms  output same  skipped 16  retries 0
+base-db: body                plain  15673 ms  fast   2092 ms  output same  skipped 16  retries 0
+hir-ty: body                 plain  12936 ms  fast   7126 ms  output same  skipped 11  retries 0
+hir-ty: body                 plain  13469 ms  fast   6776 ms  output same  skipped 11  retries 0
+hir-ty: body                 plain  12857 ms  fast   6756 ms  output same  skipped 11  retries 0

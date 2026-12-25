@@ -813,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn private_types_values_and_names_can_change() {
+    fn private_types_values_and_imports_can_change() {
         for (a, b) in [
             ("struct Q(u8);", "struct Q(u16);"),
             ("", "#[derive(Clone, Debug)] pub(crate) enum E { A }"),

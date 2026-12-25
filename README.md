@@ -39,15 +39,15 @@ rust-analyzer, 4 çekirdekli Linux, Rust 1.101, `cargo build --bin rust-analyzer
 
 | Düzenleme | `cargo build` | `cargo speedup build` | Kazanç |
 |---|---|---|---|
-| `syntax`: fonksiyon gövdesi | 17,6 sn | 2,6 sn | %85 |
-| `syntax`: yeni private fonksiyon | 18,6 sn | 3,1 sn | %84 |
-| `syntax`: yeni private `struct`, `use`, `const` ve fonksiyon | 25,5 sn | 3,4 sn | %87 |
-| `base-db`: fonksiyon gövdesi | 17,3 sn | 2,3 sn | %87 |
-| `hir-ty` (en büyük crate): fonksiyon gövdesi | 14,9 sn | 7,3 sn | %51 |
+| `syntax`: fonksiyon gövdesi | 18,1 sn | 3,1 sn | %83 |
+| `syntax`: yeni private fonksiyon | 17,2 sn | 2,8 sn | %84 |
+| `syntax`: yeni private `struct`, `use`, `const` ve fonksiyon | 23,0 sn | 3,0 sn | %87 |
+| `base-db`: fonksiyon gövdesi | 15,7 sn | 2,1 sn | %87 |
+| `hir-ty` (en büyük crate): fonksiyon gövdesi | 12,9 sn | 6,8 sn | %48 |
 
-**Her değişiklikte kazandırmaz.** Ardışık 16 gerçek commit bütün olarak derlendiğinde toplam 459 sn yerine 424 sn sürdü (%8), çünkü çoğu ortak bir arayüzü gerçekten değiştiriyor. Tek tek bakınca fark, 18,5 → 3,7 sn ile ölçüm gürültüsü (±%15) arasında değişiyor. Asıl kazanç küçük düzenle-derle-dene adımlarındadır. Tek crate'li projelerde fayda beklemeyin.
+**Her değişiklikte kazandırmaz.** Ardışık 16 gerçek commit bütün olarak derlendiğinde toplam 436 sn yerine 407 sn sürdü (%7), çünkü çoğu ortak bir arayüzü gerçekten değiştiriyor. En iyi commit 16,9 yerine 7,3 sn sürdü. Atlanacak crate olmayan commit'lerde iki araç arasındaki fark ölçüm gürültüsü kadar, yaklaşık ±%10. Asıl kazanç küçük düzenle-derle-dene adımlarındadır. Tek crate'li projelerde fayda beklemeyin.
 
-Doğruluk: yukarıdaki bütün derlemelerde ve ripgrep'in 40 commit'inde iki programın denenen komutlardaki çıktısı aynıydı. ripgrep'in kendi testleri de araçla derlenince geçti.
+Doğruluk: yukarıdaki bütün derlemelerde ve ripgrep'in 40 commit'inde iki programın denenen komutlardaki çıktısı aynıydı. ripgrep'in kendi testleri de araçla derlenince geçti. Nasıl tekrarlanacağı [Testler](#testler) bölümünde.
 
 ### Nasıl çalışır?
 
@@ -157,6 +157,65 @@ Sık kullanılan seçenekler (`cargo speedup --help` hepsini gösterir):
 - `sccache` gibi sarmalayıcılar ölçüm sırasında kapatılır.
 - Linker ayarı `.cargo/config.toml` dosyasına yazılır. Bu dosya repoya giriyorsa ekipteki herkesin (ve CI'ın) o linker'ı kurması gerekir.
 - macOS ve Windows'ta yalnızca küçük bir test projesiyle denendi.
+
+## Testler
+
+```bash
+cargo test
+```
+
+Bütün testleri çalıştırır ve yaklaşık bir dakika sürer. Ağ erişimi yalnızca bağımlılıklar indirilmemişse gerekir.
+
+| Dosya | Test | Neyi doğrular |
+|---|---|---|
+| `src/*.rs` | 26 birim testi | Aşağıdaki tablo |
+| `tests/build.rs` | 6 uçtan uca test | `cargo speedup build` ile derlenen programın `cargo build` ile aynı çıktıyı vermesi |
+| `tests/end_to_end.rs` | 3 uçtan uca test | Ayar denemesinin proje dosyalarına dokunmaması, `apply`, geri alma |
+
+Birim testleri:
+
+| Modül | Test | Konu |
+|---|---|---|
+| `interface` | 8 | Hangi değişikliği diğer crate'ler görebilir, hangisini göremez |
+| `search` | 5 | Ölçüm gürültüsünün kazanç sayılmaması, ayarların birleştirilmesi |
+| `settings` | 5 | `Cargo.toml` yazarken yorumların ve biçimin korunması |
+| `rlib` | 2 | rustc'nin ürettiği kitaplıklarda metadata değiştirme |
+| `build`, `cli` | 4 | Seçenekler ve `--explain` çıktısı |
+| `wrapper`, `project` | 2 | Güvenli olmayan derleyici ayarlarında geri durma, düzenlenecek dosyanın seçimi |
+
+`tests/build.rs` küçük bir workspace'i (proc macro dahil) iki araçla da derler ve şunları dener:
+
+- fonksiyon gövdesi, `Drop`, generic, `#[inline]`, `const fn`, tip ve `include_str!` değişiklikleri
+- yeni private fonksiyon, tip, sabit ve `impl` blokları
+- derleme hataları ve düzeltilmeleri, uyarıların tekrar gösterilmesi
+- ortadan kalkan generic kod örneğinden sonra kendiliğinden tam derleme
+- `check` ve `test` komutları, incremental derleme açıkken ve kapalıyken
+
+CI bunları her push'ta Linux, macOS ve Windows'ta, ayrıca Linux'ta desteklenen en eski sürümle (Rust 1.89) çalıştırır. Ardından `./demo.sh` koşar ve iki programın çıktısı farklıysa hata verir.
+
+### Gerçek projelerde
+
+Bu betikler projeyi `target/bench/` altına indirir ve iki aracı karşılaştırır. Linux gerekir, rust-analyzer için ayrıca Rust 1.101. Ölçüm sırasında makinede başka iş çalıştırmayın.
+
+```bash
+bench/ripgrep.sh
+```
+
+```bash
+bench/rust-analyzer.sh edits
+```
+
+```bash
+bench/rust-analyzer.sh commits
+```
+
+| Betik | Ne yapar | Süre | Son sonuç |
+|---|---|---|---|
+| `ripgrep.sh` | 40 gerçek commit'te çıktıları karşılaştırır, ripgrep'in kendi testlerini çalıştırır | ~4 dk | 40/40 aynı, 1389 test geçti |
+| `rust-analyzer.sh edits` | 5 düzenlemeyi üçer kez ölçer | ~10 dk | 15/15 aynı, %48-87 kazanç |
+| `rust-analyzer.sh commits` | 16 ardışık commit'i ölçer | ~20 dk | 16/16 aynı, toplamda %7 kazanç |
+
+Ham çıktılar [`bench/results`](bench/results) klasöründedir.
 
 ## Lisans
 

@@ -1,0 +1,17 @@
+beec86e079                   plain  30096 ms  fast  29196 ms  output same  skipped  0  retries 0
+7b93f88fa3                   plain  34034 ms  fast  34749 ms  output same  skipped  0  retries 0
+2d81a33a17                   plain  55027 ms  fast  53638 ms  output same  skipped  0  retries 0
+2009b3beac                   plain  69038 ms  fast  68011 ms  output same  skipped  9  retries 0
+672a7d0046                   plain  16723 ms  fast  15983 ms  output same  skipped  0  retries 0
+3f8fdbeab6                   plain  16745 ms  fast  17928 ms  output same  skipped  0  retries 0
+53c5458d28                   plain  14885 ms  fast  15284 ms  output same  skipped  0  retries 0
+6165c45b4e                   plain  25384 ms  fast  21422 ms  output same  skipped 10  retries 0
+b4d772f6ec                   plain   6232 ms  fast   5082 ms  output same  skipped  1  retries 0
+2a24c50ea7                   plain  16448 ms  fast  15963 ms  output same  skipped  0  retries 0
+561b40c720                   plain  14251 ms  fast  15670 ms  output same  skipped  0  retries 0
+e15a0ed445                   plain  56518 ms  fast  50701 ms  output same  skipped 10  retries 0
+ce319a03b9                   plain  19480 ms  fast  15428 ms  output same  skipped 10  retries 0
+8656c8e4f6                   plain  16902 ms  fast   7251 ms  output same  skipped 19  retries 0
+fc2a1103c3                   plain   6295 ms  fast   5920 ms  output same  skipped  0  retries 0
+27a76f6dd5                   plain  38777 ms  fast  34949 ms  output same  skipped 10  retries 0
+total: plain 436 s, fast 407 s
