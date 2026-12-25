@@ -34,7 +34,10 @@ pub fn text() -> &'static str { include_str!(\"text.txt\") }
 ";
 
 impl Ws {
-    /// app -> mid -> core, mid -> mac (proc macro) -> core
+    /// app -> mid -> core, mid -> mac (proc macro) -> core, app -> side -> core
+    ///
+    /// A proc macro contains the code of `core`, and some linkers write a new id
+    /// into every file. `mid` may thus be compiled again; `side` never needs it.
     fn new(name: &str) -> Self {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("build")
@@ -49,7 +52,7 @@ impl Ws {
         };
         ws.write(
             "Cargo.toml",
-            "[workspace]\nmembers = [\"app\", \"mid\", \"core\", \"mac\"]\nresolver = \"2\"\n",
+            "[workspace]\nmembers = [\"app\", \"mid\", \"side\", \"core\", \"mac\"]\nresolver = \"2\"\n",
         );
         ws.write("core/Cargo.toml", &package("corelib", ""));
         ws.write("core/src/lib.rs", CORE);
@@ -83,15 +86,24 @@ impl Ws {
              mac::at_build!())\n}\n",
         );
         ws.write(
+            "side/Cargo.toml",
+            &package("side", "[dependencies]\ncorelib = { path = \"../core\" }\n"),
+        );
+        ws.write(
+            "side/src/lib.rs",
+            "pub fn side() -> u32 { let forgotten = 1; corelib::plain(2) + corelib::generic(3u8) }\n",
+        );
+        ws.write(
             "app/Cargo.toml",
             &package(
                 "app",
-                "[dependencies]\ncorelib = { path = \"../core\" }\nmid = { path = \"../mid\" }\n",
+                "[dependencies]\ncorelib = { path = \"../core\" }\nmid = { path = \"../mid\" }\n\
+                 side = { path = \"../side\" }\n",
             ),
         );
         ws.write(
             "app/src/main.rs",
-            "fn main() { println!(\"{} {}\", mid::all(), corelib::plain(1)); }\n\
+            "fn main() { println!(\"{} {} {}\", mid::all(), side::side(), corelib::plain(1)); }\n\
              #[test] fn t() { assert_eq!(corelib::plain(1), 2); }\n",
         );
         ws
@@ -135,9 +147,14 @@ impl Ws {
     }
 
     fn output(&self, dir: &str) -> String {
-        let out = Command::new(self.root.join(dir).join("debug/app"))
-            .output()
-            .unwrap();
+        let out = Command::new(
+            self.root
+                .join(dir)
+                .join("debug")
+                .join(format!("app{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .output()
+        .unwrap();
         assert!(out.status.success());
         String::from_utf8(out.stdout).unwrap()
     }
@@ -169,11 +186,7 @@ fn programs_match_without_incremental_compilation() {
     every_kind_of_edit(ws);
 }
 
-/// Without incremental compilation a small crate is a single object file. The
-/// proc macro then contains all of `corelib`, changes with it, and `mid` has to
-/// be compiled again. So only the incremental run must skip something.
 fn every_kind_of_edit(ws: Ws) {
-    let skipped = |b: Built| b.skipped() || !ws.incremental;
     ws.same("first build");
     // The macro runs `plain` at build time, so this must reach `mid` too.
     ws.same("nothing");
@@ -186,9 +199,9 @@ fn every_kind_of_edit(ws: Ws) {
         "{ 7 }",
         "{ let mut v = vec![1u64];\n v.push(2);\n v.len() as u32 }",
     );
-    assert!(skipped(ws.same("plain body, other file, more lines")));
+    assert!(ws.same("plain body, other file, more lines").skipped());
     ws.edit("core/src/lib.rs", "drop {}", "dropped {}");
-    assert!(skipped(ws.same("Drop body")));
+    assert!(ws.same("Drop body").skipped());
 
     ws.edit(
         "core/src/lib.rs",
@@ -204,7 +217,7 @@ fn every_kind_of_edit(ws: Ws) {
         "fn extra() -> u8 { 1 }\npub fn",
     );
     ws.edit("core/src/part.rs", "v.len()", "extra(); v.len()");
-    assert!(skipped(ws.same("another private helper")));
+    assert!(ws.same("another private helper").skipped());
 
     for (from, to) in [
         ("+ 10", "+ 20"),
@@ -230,11 +243,15 @@ fn every_kind_of_edit(ws: Ws) {
 #[test]
 fn warnings_are_repeated_like_cargo_does() {
     let ws = Ws::new("warnings");
-    assert!(ws.same("first").log.contains("unused variable"));
+    assert!(
+        ws.same("first")
+            .log
+            .contains("unused variable: `forgotten`")
+    );
     ws.edit("core/src/part.rs", "{ 7 }", "{ 8 }");
     let fast = ws.same("edit below the warning");
     assert!(
-        fast.skipped() && fast.log.contains("unused variable"),
+        fast.skipped() && fast.log.contains("unused variable: `forgotten`"),
         "{}",
         fast.log
     );

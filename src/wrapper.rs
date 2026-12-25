@@ -65,8 +65,9 @@ fn run(args: &[OsString]) -> Result<i32> {
             && old.common == now.common
             && unit.outputs_intact(&old.outputs)
             && let Some(files) = old.same_interface()
+            && let Some(rlib) = unit.read_kept_rlib()
         {
-            return freeze(args, &unit, &now, &old, files);
+            return freeze(args, &unit, &old, files, &rlib);
         }
     }
     compile(args, &unit, &now)
@@ -107,7 +108,7 @@ impl Unit {
     fn parse(args: &[&str]) -> Option<Self> {
         let (mut name, mut out_dir, mut extra) = (None, None, "");
         let (mut types, mut emit, mut externs) = (vec![], vec![], vec![]);
-        let mut can_freeze = cfg!(target_os = "linux");
+        let mut can_freeze = true;
         let mut test = false;
         let mut it = args.iter().skip(1).copied();
         while let Some(arg) = it.next() {
@@ -133,8 +134,11 @@ impl Unit {
                     // Optimized crates share the bodies of small functions.
                     Some(("opt-level", v)) => can_freeze &= v == "0",
                     Some(("lto" | "linker-plugin-lto", _)) => can_freeze = false,
-                    // Objects would point at debuginfo in a temporary place.
-                    Some(("split-debuginfo", v)) => can_freeze &= v == "off",
+                    // On Linux, objects would point at debuginfo in a temporary
+                    // place. Elsewhere it stays inside the .rlib.
+                    Some(("split-debuginfo", v)) => {
+                        can_freeze &= v == "off" || !cfg!(target_os = "linux");
+                    }
                     _ => {}
                 },
                 "-O" => can_freeze = false,
@@ -192,6 +196,16 @@ impl Unit {
 
     fn keep_rlib(&self) -> Result<()> {
         link_file(&self.output("rlib"), &self.kept_rlib())
+    }
+
+    /// Empty if the unit makes no .rlib. `None` if we could not write it back.
+    fn read_kept_rlib(&self) -> Option<Vec<u8>> {
+        if !self.links {
+            return Some(vec![]);
+        }
+        fs::read(self.kept_rlib())
+            .ok()
+            .filter(|r| rlib::supported(r))
     }
 
     fn output_files(&self) -> Vec<PathBuf> {
@@ -502,7 +516,13 @@ fn remember(unit: &Unit, now: &Inputs, lines: Vec<String>, started: SystemTime) 
 }
 
 /// Compile the crate, but let the others keep seeing its previous metadata.
-fn freeze(args: &[OsString], unit: &Unit, now: &Inputs, old: &State, files: Files) -> Result<i32> {
+fn freeze(
+    args: &[OsString],
+    unit: &Unit,
+    old: &State,
+    files: Files,
+    old_rlib: &[u8],
+) -> Result<i32> {
     let tmp = unit.out_dir.join(format!("{}.speedup", unit.stem));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp)?;
@@ -526,7 +546,7 @@ fn freeze(args: &[OsString], unit: &Unit, now: &Inputs, old: &State, files: File
         }
     }
     let result = if replaced {
-        frozen_compile(&args, unit, now, old, files, &tmp, real)
+        frozen_compile(&args, unit, old, files, &tmp, real, old_rlib)
     } else {
         Err(anyhow::anyhow!("no --out-dir"))
     };
@@ -538,11 +558,11 @@ fn freeze(args: &[OsString], unit: &Unit, now: &Inputs, old: &State, files: File
 fn frozen_compile(
     args: &[OsString],
     unit: &Unit,
-    now: &Inputs,
     old: &State,
     files: Files,
     tmp: &Path,
     real: &str,
+    old_rlib: &[u8],
 ) -> Result<i32> {
     let (code, lines) = stream(&args[0], &args[1..], |l| !is_artifact(l))?;
     if code != 0 {
@@ -565,7 +585,7 @@ fn frozen_compile(
     if unit.links {
         let rlib = unit.output("rlib");
         let new = fs::read(tmp.join(rlib.file_name().context("no name")?))?;
-        let merged = rlib::with_metadata_of(&new, &fs::read(unit.kept_rlib())?)?;
+        let merged = rlib::with_metadata_of(&new, old_rlib)?;
         let part = tmp.join("merged");
         fs::write(&part, merged)?;
         fs::rename(part, &rlib)?;
@@ -584,22 +604,31 @@ fn frozen_compile(
         frozen: true,
     }
     .save(unit)?;
-    debug_assert_eq!(now.common, old.common);
     Ok(0)
 }
+
+/// How linkers complain about a missing symbol. Microsoft's messages are
+/// translated, their numbers are not.
+const UNDEFINED: &[&str] = &[
+    "undefined symbol",
+    "undefined reference",
+    "Undefined symbols",
+    "LNK2001",
+    "LNK2019",
+];
 
 /// Binaries, tests, proc macros: always compiled and linked for real.
 fn link(args: &[OsString], unit: &Unit) -> Result<i32> {
     let mut args = args.to_vec();
-    if unit.shared && !frozen_states(unit).is_empty() {
-        // Shared libraries may have undefined symbols unless told otherwise,
-        // and would then fail only when loaded.
+    if cfg!(target_os = "linux") && unit.shared && !frozen_states(unit).is_empty() {
+        // On Linux, shared libraries may have undefined symbols unless told
+        // otherwise, and would then fail only when loaded.
         args.push("-Clink-arg=-Wl,-z,defs".into());
     }
     let (code, lines) = stream(&args[0], &args[1..], |_| true)?;
     // Old metadata may promise an instance of a generic function that the new
     // code no longer contains. Rare, and the linker notices.
-    let missing = |l: &String| l.contains("undefined symbol") || l.contains("undefined reference");
+    let missing = |l: &String| UNDEFINED.iter().any(|u| l.contains(u));
     if code != 0 && lines.iter().any(missing) && thaw(unit) {
         log("retry");
     }
@@ -649,10 +678,9 @@ mod tests {
             args.extend(["--out-dir", &out]);
             Unit::parse(&args).unwrap().can_freeze
         };
-        assert_eq!(
-            can_freeze("-C opt-level=0 -C debuginfo=2"),
-            cfg!(target_os = "linux")
-        );
+        assert!(can_freeze("-C opt-level=0 -C debuginfo=2"));
+        let unpacked = can_freeze("-C split-debuginfo=unpacked");
+        assert_eq!(unpacked, !cfg!(target_os = "linux"));
         for flags in [
             "-C opt-level=1",
             "-Copt-level=s",
@@ -661,7 +689,6 @@ mod tests {
             "-Z inline-mir=yes",
             "-Zmir-opt-level=2",
             "-C lto=thin",
-            "-C split-debuginfo=unpacked",
         ] {
             assert!(!can_freeze(flags), "{flags}");
         }

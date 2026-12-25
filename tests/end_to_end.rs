@@ -81,15 +81,18 @@ fn measures_without_touching_the_project() {
     let (mut before, mut after) = (vec![], vec![]);
     snapshot(&root, &mut before);
     // From a member directory, as people do.
-    let out = speedup(
-        &root.join("app"),
-        &["--runs", "3", "--only", "no-debug", "--json"],
-    );
+    let out = speedup(&root.join("app"), &["--runs", "3", "--json"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert!(!err.contains("does not work here"), "{err}");
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(json["tried"][0]["id"], "no-debug");
+    let tried: Vec<_> = json["tried"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["id"])
+        .collect();
+    assert!(tried.iter().any(|t| *t == "no-debug"), "{tried:?}");
     snapshot(&root, &mut after);
     assert_eq!(before, after);
     assert!(

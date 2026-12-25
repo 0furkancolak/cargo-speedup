@@ -25,6 +25,17 @@ pub fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
+/// Without symlinks, so that paths can be compared. On Windows this gives
+/// `\\?\C:\...`, which not every tool understands, so shorten it.
+fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    let real = path.canonicalize()?;
+    let short = real.to_str().and_then(|p| p.strip_prefix(r"\\?\"));
+    Ok(match short {
+        Some(p) if cfg!(windows) && p.as_bytes().get(1) == Some(&b':') => p.into(),
+        _ => real,
+    })
+}
+
 fn stdout(cmd: &mut Command) -> Result<String> {
     let out = cmd
         .output()
@@ -37,18 +48,17 @@ fn stdout(cmd: &mut Command) -> Result<String> {
 
 impl Project {
     pub fn find(edit: Option<&Path>) -> Result<Self> {
-        let cwd = std::env::current_dir()?.canonicalize()?;
+        let cwd = canonical(&std::env::current_dir()?)?;
         let meta: Json = serde_json::from_str(&stdout(cargo().args([
             "metadata",
             "--format-version=1",
             "--no-deps",
         ]))?)?;
-        let root = Path::new(
+        let root = canonical(Path::new(
             meta["workspace_root"]
                 .as_str()
                 .context("no workspace root")?,
-        )
-        .canonicalize()?;
+        ))?;
         let Ok(rel_cwd) = cwd.strip_prefix(&root).map(Path::to_path_buf) else {
             bail!("run this from inside the workspace at {}", root.display());
         };
@@ -62,9 +72,7 @@ impl Project {
 
         let edit_files = match edit {
             Some(file) => {
-                let file = file
-                    .canonicalize()
-                    .with_context(|| format!("--edit {}", file.display()))?;
+                let file = canonical(file).with_context(|| format!("--edit {}", file.display()))?;
                 let rel = file
                     .strip_prefix(&root)
                     .context("--edit must name a file inside the workspace")?;
@@ -103,9 +111,7 @@ fn check_path_deps(meta: &Json, root: &Path) -> Result<()> {
             let Some(path) = d["path"].as_str() else {
                 continue;
             };
-            let real = Path::new(path)
-                .canonicalize()
-                .unwrap_or_else(|_| path.into());
+            let real = canonical(Path::new(path)).unwrap_or_else(|_| path.into());
             if !real.starts_with(root) {
                 bail!(
                     "`{}` depends on `{path}`, which is outside the workspace; \
@@ -181,8 +187,12 @@ fn crate_roots(meta: &Json, root: &Path) -> Vec<PathBuf> {
                 let is_wanted = kinds
                     .filter_map(Json::as_str)
                     .any(|k| k == wanted || (wanted == "lib" && k.ends_with("lib")));
-                let src = t["src_path"].as_str().map(Path::new);
-                if is_wanted && let Some(rel) = src.and_then(|s| s.strip_prefix(root).ok()) {
+                let src = t["src_path"]
+                    .as_str()
+                    .and_then(|s| canonical(Path::new(s)).ok());
+                if is_wanted
+                    && let Some(rel) = src.as_deref().and_then(|s| s.strip_prefix(root).ok())
+                {
                     found.push(rel.to_path_buf());
                 }
             }
