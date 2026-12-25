@@ -117,3 +117,7 @@ Sık kullanılan seçenekler (`cargo speedup --help` hepsini gösterir):
 - `sccache` gibi sarmalayıcılar ölçüm sırasında kapatılır.
 - Linker ayarı `.cargo/config.toml` dosyasına yazılır. Bu dosya repoya giriyorsa ekipteki herkesin (ve CI'ın) o linker'ı kurması gerekir.
 - Yalnızca Linux'ta denendi. macOS ve Windows test edilmedi.
+
+## Lisans
+
+[MIT](LICENSE-MIT) veya [Apache-2.0](LICENSE-APACHE), tercihinize göre.
