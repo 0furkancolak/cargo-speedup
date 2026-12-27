@@ -1,222 +1,129 @@
-# cargo-speedup
+<div align="center">
 
-Rust derleme süresini iki yoldan kısaltır:
+<img src="assets/logo/logo.svg" width="112" alt="">
 
-1. **`cargo speedup build`**: Bir düzenleme diğer crate'leri etkileyemiyorsa onları yeniden derlemez. Çok crate'li projelerde asıl kazanç buradadır.
-2. **`cargo speedup`**: Cargo ayarlarını projenizde deneyip ölçer, işe yarayanları önerir.
+<h1>Cargo Speedup</h1>
 
-## Gereksiz derlemeleri atlamak
+Shortens rebuilds of Rust projects with many crates. When an edit cannot affect the other crates, they are not compiled again.
 
-`cargo` yerine `cargo speedup` yazın:
+[Website](https://cargo-speedup.nafru.com/en/) | [Download](https://github.com/0furkancolak/cargo-speedup/releases/latest) | [Sponsor](https://github.com/sponsors/nafrucom)
 
-```bash
-cargo speedup build
+English | [Türkçe](README.tr.md) | [Deutsch](README.de.md)
+
+[![Release](https://img.shields.io/github/v/release/0furkancolak/cargo-speedup)](https://github.com/0furkancolak/cargo-speedup/releases/latest)
+[![CI](https://github.com/0furkancolak/cargo-speedup/actions/workflows/ci.yml/badge.svg)](https://github.com/0furkancolak/cargo-speedup/actions/workflows/ci.yml)
+[![Licence](https://img.shields.io/badge/Licence-Apache--2.0-blue)](LICENSE)
+
+</div>
+
+![cargo speedup build with --explain compiles the edited crate, builds the program and skips five crates, each with the reason](docs/ekran.png)
+
+> [!IMPORTANT]
+> This is a prototype. Use plain `cargo build` for releases and in CI.
+
+## Why
+
+You change one line inside a function. Cargo then recompiles every crate that depends on it, although most of them only see the signature of that function. In a workspace with many crates you wait for work that changes nothing.
+
+Cargo Speedup compares the old and the new source. If no other crate can see the change, it compiles the edited crate, links the program and leaves the rest alone. It can also measure build settings on your own project and suggest the ones that help.
+
+## Features
+
+- **The same commands.** Type `cargo speedup` instead of `cargo` for `build`, `check`, `run` and `test`. Stable Rust is enough.
+- **It says why.** `--explain` lists what was compiled, what was skipped and the reason for each.
+- **Full builds when in doubt.** Everything it cannot judge counts as visible, and the dependent crates are compiled.
+- **It measures settings.** `cargo speedup` tries debug information, linkers and more on a copy of your project.
+- **No lucky numbers.** The best combination is measured a second time. If the gain does not repeat, nothing is suggested.
+- **Your files stay as they are.** Settings are written only when you run `cargo speedup apply`.
+
+## Results
+
+rust-analyzer on Linux with 4 cores and Rust 1.101, `cargo build --bin rust-analyzer`, median of 3 runs:
+
+| Edit | `cargo build` | `cargo speedup build` | Gain |
+| --- | --- | --- | --- |
+| `syntax`: a function body | 18.1 s | 3.1 s | 83% |
+| `syntax`: a new private function | 17.2 s | 2.8 s | 84% |
+| `base-db`: a function body | 15.7 s | 2.1 s | 87% |
+| `hir-ty`, the largest crate: a function body | 12.9 s | 6.8 s | 48% |
+
+**It does not help with every change.** Over 16 real commits in a row, the total went from 436 to 407 seconds, a gain of 7%, because most of them really change a shared interface. The difference shows in the small steps of edit, build and try. In a project with a single crate, expect nothing. The raw numbers are in [bench/results](bench/results).
+
+## Install
+
+You need Rust with `cargo`. After the installation, `cargo speedup` works in every project.
+
+**macOS and Linux**, with [Homebrew](https://brew.sh):
+
+```sh
+brew install 0furkancolak/tap/cargo-speedup
 ```
 
-`check`, `run` ve `test` de aynı şekilde çalışır. Stable Rust yeterlidir.
+**Windows**, with [Scoop](https://scoop.sh):
 
-Neyin derlendiğini, neyin atlandığını ve nedenini görmek için `--explain` ekleyin:
-
-```text
-$ cargo speedup build --explain
-  compiled core_lib                   0.1s  no other crate can see the change
-  built    app                        0.1s  contains code of its dependencies
-  skipped  parser                           nothing it uses changed
-  skipped  search                           nothing it uses changed
+```powershell
+scoop bucket add 0furkancolak https://github.com/0furkancolak/scoop-bucket
+scoop install cargo-speedup
 ```
 
-### Canlı gösterim
+**Installers and archives** are on [the page of the latest release](https://github.com/0furkancolak/cargo-speedup/releases/latest):
 
-```bash
-./demo.sh
+| System | File |
+| --- | --- |
+| Windows (x86_64) | `-setup.exe`, installs for your user and adds the program to `PATH` |
+| Debian and Ubuntu (x86_64) | `.deb` |
+| Other Linux (x86_64) | `.tar.gz` |
+
+The Mac package is signed and notarized by Apple. The Windows files are not signed, so Windows warns when you open a copy you downloaded by hand. You can check a download against the `SHA256SUMS` file on the same page.
+
+**From source**, with Rust 1.89 or newer:
+
+```sh
+git clone https://github.com/0furkancolak/cargo-speedup
+cd cargo-speedup
+cargo install --locked --path .
 ```
 
-Küçük bir workspace üretir, dört farklı düzenleme yapar ve her birini hem `cargo build` hem `cargo speedup build` ile derler. Süreleri, kararların nedenlerini ve iki programın aynı çıktıyı verdiğini gösterir. Yaklaşık bir dakika sürer.
+## Quick start
 
-### Sonuçlar
-
-rust-analyzer, 4 çekirdekli Linux, Rust 1.101, `cargo build --bin rust-analyzer`. Medyan, 3 tekrar:
-
-| Düzenleme | `cargo build` | `cargo speedup build` | Kazanç |
-|---|---|---|---|
-| `syntax`: fonksiyon gövdesi | 18,1 sn | 3,1 sn | %83 |
-| `syntax`: yeni private fonksiyon | 17,2 sn | 2,8 sn | %84 |
-| `syntax`: yeni private `struct`, `use`, `const` ve fonksiyon | 23,0 sn | 3,0 sn | %87 |
-| `base-db`: fonksiyon gövdesi | 15,7 sn | 2,1 sn | %87 |
-| `hir-ty` (en büyük crate): fonksiyon gövdesi | 12,9 sn | 6,8 sn | %48 |
-
-**Her değişiklikte kazandırmaz.** Ardışık 16 gerçek commit bütün olarak derlendiğinde toplam 436 sn yerine 407 sn sürdü (%7), çünkü çoğu ortak bir arayüzü gerçekten değiştiriyor. En iyi commit 16,9 yerine 7,3 sn sürdü. Atlanacak crate olmayan commit'lerde iki araç arasındaki fark ölçüm gürültüsü kadar, yaklaşık ±%10. Asıl kazanç küçük düzenle-derle-dene adımlarındadır. Tek crate'li projelerde fayda beklemeyin.
-
-Doğruluk: yukarıdaki bütün derlemelerde ve ripgrep'in 40 commit'inde iki programın denenen komutlardaki çıktısı aynıydı. ripgrep'in kendi testleri de araçla derlenince geçti. Nasıl tekrarlanacağı [Testler](#testler) bölümünde.
-
-### Nasıl çalışır?
-
-Cargo, bir crate değişince ona bağlı bütün crate'leri yeniden derler. Oysa bağlı crate'ler çoğu fonksiyonun yalnızca imzasını görür.
-
-```mermaid
-flowchart TD
-    A[Cargo bir crate için rustc çağırır] --> B{Crate'in kaynağı veya<br>kullandığı metadata değişti mi?}
-    B -- Hayır --> C[Atla: önceki çıktıyı kullan]
-    B -- "Yalnızca kaynağı" --> D{Değişikliği başka<br>crate'ler görebilir mi?}
-    D -- Hayır --> E[Derle, ama eski metadata'yı koru]
-    E --> C2[Üstteki crate'ler değişiklik görmez, atlanır]
-    D -- Evet --> F[Normal derle]
-    B -- "Kullandığı metadata" --> F
-    C2 --> G[Program her zaman yeniden linklenir]
-    F --> G
+```sh
+cargo speedup build             # build, but skip crates that cannot see the change
+cargo speedup build --explain   # also show what was skipped, and why
+cargo speedup test              # the same for tests
+cargo speedup                   # measure build settings, takes several minutes
+cargo speedup apply             # write the measured settings to your project
 ```
 
-"Görebilir mi?" sorusunu yanıtlamak için araç, kaynağın eski ve yeni halini ayrıştırıp karşılaştırır:
+To see it at work without a project of your own, run `./demo.sh` in a copy of this repository. It creates a small workspace, makes four builds with both commands and compares the programs.
 
-- **Görünmez:** sıradan fonksiyon gövdeleri, testler, belge yorumları, dışarıdan ulaşılamayan private fonksiyonlar, tipler, sabitler ve `use` satırları.
-- **Görünür:** imzalar, `pub` öğeler, generic / `const` / `async` / `#[inline]` fonksiyonlar, `-> impl Trait`, trait'lerin varsayılan metotları, makrolar, tanınmayan attribute'lar. Bunların adını andığı private öğeler de görünür sayılır. Emin olunamayan her şey buraya girer.
+## Limits
 
-### Bilinmesi gerekenler
+- **It is a prototype.** Use plain `cargo build` for releases and in CI.
+- A macro call inside a function body can produce an `impl` that other crates see. If the call does not show it, the change can be missed. When something looks odd, compare with `cargo build`.
+- In skipped crates, line numbers in panics and debug information of generic and inline code can stay old until the next full build.
+- It works fully only for crates with `opt-level = 0`, and it does not touch dependencies outside the workspace.
+- If a proc macro uses the edited crate, the crates that use the macro may be compiled again. On macOS and Windows this always happens.
+- It cannot be combined with `RUSTC_WORKSPACE_WRAPPER`. If you alternate with plain `cargo build`, workspace crates are compiled twice.
+- **The times above are from Linux.** On macOS and Windows only ripgrep was tried. The programs behaved the same and the gain was small. The Intel half of the Mac package was only started with Rosetta, never used on a real Intel Mac.
 
-- Prototiptir. Yayın derlemelerinde ve CI'da normal `cargo build` kullanın.
-- Atlanan crate'lerdeki generic ve inline kodun debug bilgisi ve panic satır numaraları, bir sonraki tam derlemeye kadar eski kalabilir.
-- Nadiren, bağlı bir crate'in kullandığı generic kod örneği ortadan kalkar. Linker bunu fark eder ve araç kendiliğinden tam derleme yapar, o derleme normalden uzun sürer.
-- Gövdesindeki bir makro çağrısı dışarıyı etkileyen bir `impl` üretiyorsa ve bu, çağrının kendisinden anlaşılmıyorsa değişiklik gözden kaçabilir. Şüphede `cargo build` ile karşılaştırın.
-- Linux, macOS ve Windows'ta çalışır, testler üçünde de koşar. Yukarıdaki süreler Linux'tandır. macOS ve Windows'ta yalnızca ripgrep ile denendi: çıktılar aynıydı, kazanç küçüktü (proje zaten 1-3 saniyede derleniyor).
-- Düzenlenen crate'i kullanan bir proc macro varsa, o makroyu kullanan crate'ler de yeniden derlenebilir. macOS ve Windows'ta bu hep olur, çünkü linker her dosyaya yeni bir kimlik yazar.
-- Yalnızca `opt-level = 0` crate'lerde tam çalışır. Workspace üyesi olmayan bağımlılıklara dokunmaz.
-- Private bir `use` ile gelen trait, adı da geçiyorsa, görünür generic bir gövdedeki metot çağrısının anlamını kuramsal olarak değiştirebilir. Araç bunu fark etmez.
-- `RUSTC_WORKSPACE_WRAPPER` ile birlikte kullanılamaz. Normal `cargo build` ile dönüşümlü kullanınca workspace crate'leri iki kez derlenir.
+The [full list](docs/usage.md#limits-of-skipping) has the details, and measuring has [limits of its own](docs/usage.md#limits-of-measuring).
 
-## Ayarları denemek
+## Documentation
 
-Ayarları tek tek dener, ölçer ve yalnızca işe yarayanları önerir.
+- [Usage](docs/usage.md): how it decides, all options and settings, how it measures, tests and benchmarks.
+- [Changelog](CHANGELOG.md)
+- [Security policy](SECURITY.md)
 
-### Kullanım
+## Contributing
 
-```bash
-cargo install --path .
-```
+Bug reports and ideas are welcome as [issues](https://github.com/0furkancolak/cargo-speedup/issues). A build that differs from `cargo build` is the most useful report. Before you send a change, please run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`. Security problems do not belong in a public issue. [SECURITY.md](SECURITY.md) describes how to report them privately.
 
-Ölçmek istediğiniz projenin içinde:
+## Support
 
-```bash
-cargo speedup
-```
+Cargo Speedup is free. If it helps you, you can support the work through [GitHub Sponsors](https://github.com/sponsors/nafrucom), and every feature stays free either way.
 
-Sonucu beğenirseniz `Cargo.toml` ve `.cargo/config.toml` dosyalarına yazdırın:
+## Licence
 
-```bash
-cargo speedup apply
-```
+[Apache-2.0](LICENSE). The licences of the included libraries are in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
 
-Sık kullanılan seçenekler (`cargo speedup --help` hepsini gösterir):
-
-| Seçenek | Anlamı |
-|---|---|
-| `--mode check` / `--mode test` | `cargo build` yerine `cargo check` veya `cargo test --no-run` süresini ölçer |
-| `--optimize cold` | Düzenleme sonrası derleme yerine sıfırdan derlemeyi iyileştirir |
-| `--edit src/foo.rs` | Denemede düzenlenecek dosyayı seçer |
-| `--only mold,line-tables` | Yalnızca bu ayarları dener |
-| `-- -p app` | `--` sonrası her derlemede Cargo'ya aktarılır |
-
-### Denenen ayarlar
-
-| Ad | Ne yapar |
-|---|---|
-| `deps-no-debug` | Bağımlılıklarda debug bilgisini kapatır |
-| `line-tables` | Yalnızca satır numaralarını tutar |
-| `no-debug` | Debug bilgisini tamamen kapatır |
-| `split-debuginfo` | Debug bilgisini binary dışında tutar (Linux) |
-| `fast-macros` | Proc macro ve build script'leri optimize eder |
-| `mold`, `wild` | Alternatif linker'lar (Linux, kuruluysa) |
-| `rust-lld` | Alternatif linker (Windows MSVC) |
-| `parallel-frontend`, `cranelift` | Yalnızca `cargo +nightly speedup` ile |
-
-### Nasıl ölçer?
-
-1. Projeyi `target/cargo-speedup/` altına kopyalar. Kaynak dosyalarınız `apply` demedikçe değişmez.
-2. Git geçmişinde en sık değişen dosyayı seçer ve her turda içindeki bir fonksiyonu gerçekten değiştirir. `touch` yanıltıcıdır, çünkü içerik aynı kalır.
-3. Her ayar için bir temiz derleme yapar, sonra düzenlemeleri mevcut ayarlarınızla **dönüşümlü** derler. Böylece makinenin zamanla yavaşlayıp hızlanması sonucu bozmaz.
-4. Kazananları en iyiden başlayarak birleştirir, ek katkısı olmayanı almaz.
-5. Seçilen kombinasyonu sıfırdan **yeniden** ölçer. Kazanç tekrarlanmazsa hiçbir şey önermez.
-
-%5'in altındaki veya turların en az beşte dördünde görülmeyen farklar kazanç sayılmaz. Temiz derlemeyi %20'den fazla yavaşlatan ayarlar seçilmez.
-
-### Örnek sonuçlar
-
-4 çekirdekli Linux makine, Rust 1.97, `mold` 2.30. Süreler son kontrol turundandır, temiz derleme tek ölçümdür.
-
-| Proje | Komut | Seçilen | Düzenleme sonrası | Temiz derleme |
-|---|---|---|---|---|
-| ripgrep | `build` | `no-debug` | 0,98 → 0,89 sn (%9) | 10,8 → 8,2 sn (%24) |
-| bat | `build` | `line-tables` | 0,99 → 0,88 sn (%11) | 42,3 → 36,9 sn (%13) |
-| axum | `test`, `-p axum` | `line-tables` | 3,29 → 2,88 sn (%12) | 44,3 → 41,4 sn (%7) |
-
-### Bilinen sınırlar
-
-- Uzun sürer: her ayar projeyi sıfırdan derler. Ölçüm sırasında makinede başka ağır iş çalıştırmayın.
-- Temiz derleme ayar başına bir kez ölçülür, bu yüzden küçük farkları kesin değildir.
-- Yalnızca `dev` profili ve makinenin kendi hedefi desteklenir.
-- Workspace dışındaki `path` bağımlılıkları desteklenmez.
-- `sccache` gibi sarmalayıcılar ölçüm sırasında kapatılır.
-- Linker ayarı `.cargo/config.toml` dosyasına yazılır. Bu dosya repoya giriyorsa ekipteki herkesin (ve CI'ın) o linker'ı kurması gerekir.
-- macOS ve Windows'ta yalnızca küçük bir test projesiyle denendi.
-
-## Testler
-
-```bash
-cargo test
-```
-
-Bütün testleri çalıştırır ve yaklaşık bir dakika sürer. Ağ erişimi yalnızca bağımlılıklar indirilmemişse gerekir.
-
-| Dosya | Test | Neyi doğrular |
-|---|---|---|
-| `src/*.rs` | 26 birim testi | Aşağıdaki tablo |
-| `tests/build.rs` | 6 uçtan uca test | `cargo speedup build` ile derlenen programın `cargo build` ile aynı çıktıyı vermesi |
-| `tests/end_to_end.rs` | 3 uçtan uca test | Ayar denemesinin proje dosyalarına dokunmaması, `apply`, geri alma |
-
-Birim testleri:
-
-| Modül | Test | Konu |
-|---|---|---|
-| `interface` | 8 | Hangi değişikliği diğer crate'ler görebilir, hangisini göremez |
-| `search` | 5 | Ölçüm gürültüsünün kazanç sayılmaması, ayarların birleştirilmesi |
-| `settings` | 5 | `Cargo.toml` yazarken yorumların ve biçimin korunması |
-| `rlib` | 2 | rustc'nin ürettiği kitaplıklarda metadata değiştirme |
-| `build`, `cli` | 4 | Seçenekler ve `--explain` çıktısı |
-| `wrapper`, `project` | 2 | Güvenli olmayan derleyici ayarlarında geri durma, düzenlenecek dosyanın seçimi |
-
-`tests/build.rs` küçük bir workspace'i (proc macro dahil) iki araçla da derler ve şunları dener:
-
-- fonksiyon gövdesi, `Drop`, generic, `#[inline]`, `const fn`, tip ve `include_str!` değişiklikleri
-- yeni private fonksiyon, tip, sabit ve `impl` blokları
-- derleme hataları ve düzeltilmeleri, uyarıların tekrar gösterilmesi
-- ortadan kalkan generic kod örneğinden sonra kendiliğinden tam derleme
-- `check` ve `test` komutları, incremental derleme açıkken ve kapalıyken
-
-CI bunları her push'ta Linux, macOS ve Windows'ta, ayrıca Linux'ta desteklenen en eski sürümle (Rust 1.89) çalıştırır. Ardından `./demo.sh` koşar ve iki programın çıktısı farklıysa hata verir.
-
-### Gerçek projelerde
-
-Bu betikler projeyi `target/bench/` altına indirir ve iki aracı karşılaştırır. Linux gerekir, rust-analyzer için ayrıca Rust 1.101. Ölçüm sırasında makinede başka iş çalıştırmayın.
-
-```bash
-bench/ripgrep.sh
-```
-
-```bash
-bench/rust-analyzer.sh edits
-```
-
-```bash
-bench/rust-analyzer.sh commits
-```
-
-| Betik | Ne yapar | Süre | Son sonuç |
-|---|---|---|---|
-| `ripgrep.sh` | 40 gerçek commit'te çıktıları karşılaştırır, ripgrep'in kendi testlerini çalıştırır | ~4 dk | 40/40 aynı, 1389 test geçti |
-| `rust-analyzer.sh edits` | 5 düzenlemeyi üçer kez ölçer | ~10 dk | 15/15 aynı, %48-87 kazanç |
-| `rust-analyzer.sh commits` | 16 ardışık commit'i ölçer | ~20 dk | 16/16 aynı, toplamda %7 kazanç |
-
-Ham çıktılar [`bench/results`](bench/results) klasöründedir.
-
-## Lisans
-
-[MIT](LICENSE-MIT) veya [Apache-2.0](LICENSE-APACHE), tercihinize göre.
+Made by [Nafru](https://nafru.com). For anything else, use the [contact page](https://nafru.com/en/contact).

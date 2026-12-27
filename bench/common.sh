@@ -3,7 +3,7 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 work=$root/target/bench
 mkdir -p "$work"
-(cd "$root" && cargo build --release --quiet)
+(cd "$root" && cargo build --release --quiet --target-dir target)
 speedup=$root/target/release/cargo-speedup
 
 checkout() { # name, url, commit, depth: a clone in $work/name, and go there

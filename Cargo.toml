@@ -1,10 +1,16 @@
 [package]
 name = "cargo-speedup"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Tries compile-time settings on your own project, measures them, and keeps only the ones that help"
-license = "MIT OR Apache-2.0"
+description = "Shortens rebuilds of Rust workspaces by skipping crates that an edit cannot affect"
+license = "Apache-2.0"
+repository = "https://github.com/0furkancolak/cargo-speedup"
+homepage = "https://cargo-speedup.nafru.com/en/"
+readme = "README.md"
+publish = false
+keywords = ["cargo", "compile-time", "build", "incremental", "cli"]
+categories = ["development-tools::cargo-plugins", "command-line-utilities"]
 
 [dependencies]
 anyhow = "1"
@@ -14,3 +20,6 @@ quote = "1"
 serde_json = "1"
 syn = { version = "2", features = ["full", "visit", "visit-mut"] }
 toml_edit = "0.22"
+
+[profile.release]
+strip = true

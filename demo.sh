@@ -6,7 +6,7 @@
 #     app -> report, search, export, stats -> parser -> core
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --quiet
+cargo build --release --quiet --target-dir target
 speedup=$PWD/target/release/cargo-speedup
 rm -rf target/demo
 mkdir -p target/demo

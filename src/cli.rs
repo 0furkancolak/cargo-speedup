@@ -200,6 +200,19 @@ mod tests {
     }
 
     #[test]
+    fn prints_its_version_with_and_without_cargo() {
+        for args in ["--version", "speedup --version"] {
+            let Action::Print(text) = run(args).unwrap() else {
+                panic!("{args}")
+            };
+            assert_eq!(
+                text,
+                concat!("cargo-speedup ", env!("CARGO_PKG_VERSION"), "\n")
+            );
+        }
+    }
+
+    #[test]
     fn rejects_bad_input() {
         for bad in [
             "--runs 1",
