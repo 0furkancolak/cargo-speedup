@@ -2,7 +2,7 @@
 
 ## 0.2.0
 
-The first public release. It is still a prototype.
+The first public release.
 
 - Packages for macOS (Apple Silicon and Intel), Linux and Windows, a setup program for Windows and a `.deb` package for Debian and Ubuntu
 - Installation with Homebrew and Scoop

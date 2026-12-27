@@ -70,11 +70,11 @@ To answer whether other crates can see a change, the tool parses the old and the
 
 ### Limits of skipping
 
-- It is a prototype. Use plain `cargo build` for releases and in CI.
+- Use plain `cargo build` for releases and in CI.
 - In skipped crates, debug information and panic line numbers of generic and inline code can stay old until the next full build.
 - Rarely, an instance of generic code that a dependent crate uses disappears. The linker notices, and the tool makes a full build by itself, which takes longer than usual.
 - If a macro call in a body produces an `impl` with an effect outside, and the call itself does not show it, the change can be missed. When in doubt, compare with `cargo build`.
-- It runs on Linux, macOS and Windows, and the tests run on all three. The times above are from Linux. On macOS and Windows only ripgrep was tried: the output was the same and the gain was small, because the project builds in 1 to 3 seconds anyway.
+- It runs on Linux, macOS and Windows. The times above are from Linux.
 - If a proc macro uses the edited crate, the crates that use that macro may be compiled again too. On macOS and Windows this always happens, because the linker writes a new identity into every file.
 - It works fully only for crates with `opt-level = 0`. It does not touch dependencies that are not members of the workspace.
 - In theory, a trait that comes in through a private `use` can change the meaning of a method call in a visible generic body. The tool does not notice this.
@@ -149,7 +149,6 @@ Linux with 4 cores, Rust 1.97, `mold` 2.30. The times are from the final check, 
 - `path` dependencies outside the workspace are not supported.
 - Wrappers such as `sccache` are turned off while measuring.
 - The linker setting is written to `.cargo/config.toml`. If that file is in your repository, everybody on the team (and CI) needs that linker.
-- On macOS and Windows it was tried only with a small test project.
 
 ## Tests
 

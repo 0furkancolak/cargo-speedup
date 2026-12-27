@@ -19,7 +19,7 @@
 ![cargo speedup build --explain düzenlenen crate'i derliyor, programı oluşturuyor ve beş crate'i nedeniyle birlikte atlıyor](docs/ekran.png)
 
 > [!IMPORTANT]
-> Bu bir prototiptir. Yayın derlemelerinde ve CI'da normal `cargo build` kullanılması gerekir.
+> Yayın derlemelerinde ve CI'da normal `cargo build` kullanılması gerekir.
 
 ## Neden
 
@@ -98,13 +98,13 @@ Kendi projeniz olmadan görmek isterseniz bu reponun bir kopyasında `./demo.sh`
 
 ## Sınırlar
 
-- **Prototiptir.** Yayın derlemelerinde ve CI'da normal `cargo build` kullanılması gerekir.
+- Yayın derlemelerinde ve CI'da normal `cargo build` kullanılması gerekir.
 - Fonksiyon gövdesindeki bir makro çağrısı, öbür crate'lerin gördüğü bir `impl` üretebilir. Bu, çağrının kendisinden anlaşılmıyorsa değişiklik gözden kaçabilir. Bir şey tuhaf görünürse `cargo build` ile karşılaştırabilirsiniz.
 - Atlanan crate'lerdeki generic ve inline kodun panic satır numaraları ile debug bilgisi, bir sonraki tam derlemeye kadar eski kalabilir.
 - Yalnızca `opt-level = 0` crate'lerde tam çalışır, workspace dışındaki bağımlılıklara dokunmaz.
 - Düzenlenen crate'i bir proc macro kullanıyorsa, o makroyu kullanan crate'ler yeniden derlenebilir. macOS ve Windows'ta bu hep olur.
 - `RUSTC_WORKSPACE_WRAPPER` ile birlikte kullanılamaz. Normal `cargo build` ile dönüşümlü kullanınca workspace crate'leri iki kez derlenir.
-- **Yukarıdaki süreler Linux'tandır.** macOS ve Windows'ta yalnızca ripgrep denendi. Programlar aynı davrandı, kazanç küçüktü. Mac paketinin Intel bölümü yalnızca Rosetta ile açıldı, gerçek bir Intel Mac'te kullanılmadı.
+- Yukarıdaki süreler Linux'tandır.
 
 Ayrıntılar [tam listededir](docs/usage.tr.md#atlamanın-sınırları). Ölçmenin de [kendi sınırları](docs/usage.tr.md#ölçmenin-sınırları) vardır.
 

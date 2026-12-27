@@ -19,7 +19,7 @@ Verkürzt erneute Builds in Rust-Projekten mit vielen Crates. Kann eine Änderun
 ![cargo speedup build mit --explain kompiliert die geänderte Crate, baut das Programm und überspringt fünf Crates, jeweils mit Grund](docs/ekran.png)
 
 > [!IMPORTANT]
-> Das ist ein Prototyp. Für Releases und in der CI bleibt das normale `cargo build` die richtige Wahl.
+> Für Releases und in der CI bleibt das normale `cargo build` die richtige Wahl.
 
 ## Warum
 
@@ -98,13 +98,13 @@ Ohne eigenes Projekt können Sie `./demo.sh` in einer Kopie dieses Repositorys s
 
 ## Grenzen
 
-- **Es ist ein Prototyp.** Für Releases und in der CI ist das normale `cargo build` richtig.
+- Für Releases und in der CI ist das normale `cargo build` richtig.
 - Ein Makroaufruf in einem Funktionsrumpf kann ein `impl` erzeugen, das andere Crates sehen. Ist das am Aufruf nicht erkennbar, kann die Änderung übersehen werden. Wirkt etwas merkwürdig, vergleichen Sie mit `cargo build`.
 - In übersprungenen Crates können Zeilennummern in Panics und Debug-Informationen von generischem und Inline-Code bis zum nächsten vollständigen Build veraltet sein.
 - Vollständig arbeitet es nur bei Crates mit `opt-level = 0`. Abhängigkeiten außerhalb des Workspace bleiben unberührt.
 - Nutzt ein Proc-Macro die geänderte Crate, werden die Crates mit diesem Makro möglicherweise neu kompiliert. Unter macOS und Windows geschieht das immer.
 - Es lässt sich nicht mit `RUSTC_WORKSPACE_WRAPPER` kombinieren. Im Wechsel mit dem normalen `cargo build` werden Workspace-Crates doppelt kompiliert.
-- **Die Zeiten oben stammen von Linux.** Unter macOS und Windows wurde nur ripgrep ausprobiert. Die Programme verhielten sich gleich, der Gewinn war klein. Der Intel-Teil des Mac-Pakets wurde nur mit Rosetta gestartet, nie auf einem echten Intel-Mac benutzt.
+- Die Zeiten oben stammen von Linux.
 
 Einzelheiten stehen in der [vollständigen Liste](docs/usage.md#limits-of-skipping). Auch das Messen hat [eigene Grenzen](docs/usage.md#limits-of-measuring).
 

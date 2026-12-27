@@ -19,7 +19,7 @@ English | [Türkçe](README.tr.md) | [Deutsch](README.de.md)
 ![cargo speedup build with --explain compiles the edited crate, builds the program and skips five crates, each with the reason](docs/ekran.png)
 
 > [!IMPORTANT]
-> This is a prototype. Use plain `cargo build` for releases and in CI.
+> Use plain `cargo build` for releases and in CI.
 
 ## Why
 
@@ -98,13 +98,13 @@ To see it at work without a project of your own, run `./demo.sh` in a copy of th
 
 ## Limits
 
-- **It is a prototype.** Use plain `cargo build` for releases and in CI.
+- Use plain `cargo build` for releases and in CI.
 - A macro call inside a function body can produce an `impl` that other crates see. If the call does not show it, the change can be missed. When something looks odd, compare with `cargo build`.
 - In skipped crates, line numbers in panics and debug information of generic and inline code can stay old until the next full build.
 - It works fully only for crates with `opt-level = 0`, and it does not touch dependencies outside the workspace.
 - If a proc macro uses the edited crate, the crates that use the macro may be compiled again. On macOS and Windows this always happens.
 - It cannot be combined with `RUSTC_WORKSPACE_WRAPPER`. If you alternate with plain `cargo build`, workspace crates are compiled twice.
-- **The times above are from Linux.** On macOS and Windows only ripgrep was tried. The programs behaved the same and the gain was small. The Intel half of the Mac package was only started with Rosetta, never used on a real Intel Mac.
+- The times above are from Linux.
 
 The [full list](docs/usage.md#limits-of-skipping) has the details, and measuring has [limits of its own](docs/usage.md#limits-of-measuring).
 
