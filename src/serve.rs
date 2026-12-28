@@ -13,6 +13,9 @@ use std::process::Command;
 /// Tells rustup to report a missing toolchain, not to install it.
 const NO_INSTALL: (&str, &str) = ("RUSTUP_AUTO_INSTALL", "0");
 
+/// Messages for this program on stdout, errors and warnings for people on stderr.
+const MESSAGE_FORMAT: &str = "--message-format=json-render-diagnostics";
+
 /// Reports which Rust the project in `dir` gets here, and what else is there.
 pub fn check(dir: &Path, target: &str) -> Result<()> {
     enter_source(dir)?;
@@ -41,6 +44,12 @@ pub fn build(request: &RemoteBuild) -> Result<()> {
     let mut env = vec![
         (name.to_string(), value.into()),
         ("CARGO_TARGET_DIR".to_string(), target_dir.clone().into()),
+        // A project may set this one apart, but links are only captured, and
+        // state is only found, in the target folder.
+        (
+            "CARGO_BUILD_BUILD_DIR".to_string(),
+            target_dir.clone().into(),
+        ),
     ];
     if request.link_at == LinkAt::Here {
         env.extend(capture_env(&request.target, &target_dir, &capture_dir)?);
@@ -115,11 +124,12 @@ fn cargo_args(request: &RemoteBuild) -> Vec<String> {
         request.command.clone(),
         "--target".to_string(),
         request.target.clone(),
-        "--message-format=json-render-diagnostics".to_string(),
+        MESSAGE_FORMAT.to_string(),
     ];
-    let no_run = "--no-run".to_string();
-    if request.command == "test" && !request.args.contains(&no_run) {
-        args.push(no_run);
+    // What comes after `--` is for the test programs, not for Cargo.
+    let mut for_cargo = request.args.iter().take_while(|a| *a != "--");
+    if request.command == "test" && !for_cargo.any(|a| a == "--no-run") {
+        args.push("--no-run".to_string());
     }
     args.extend_from_slice(&request.args);
     args
@@ -187,6 +197,26 @@ fn products(message: &Json) -> Vec<(&'static str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tests_never_run_on_the_build_machine() {
+        let args = |rest: &[&str]| {
+            cargo_args(&RemoteBuild {
+                dir: PathBuf::new(),
+                target: "t".into(),
+                link_at: LinkAt::Here,
+                thaw: false,
+                command: "test".into(),
+                args: rest.iter().map(|a| a.to_string()).collect(),
+            })
+        };
+        let ours = ["test", "--target", "t", MESSAGE_FORMAT];
+        assert_eq!(args(&["--no-run"]), [&ours[..], &["--no-run"]].concat());
+        assert_eq!(
+            args(&["--", "--no-run"]),
+            [&ours[..], &["--no-run", "--", "--no-run"]].concat()
+        );
+    }
 
     #[test]
     fn debuginfo_is_only_split_for_apple_targets() {

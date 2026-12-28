@@ -164,6 +164,62 @@ fn link_steps_are_captured_but_build_scripts_run() {
 }
 
 #[test]
+fn variants_of_a_program_are_told_apart() {
+    let server = Server::new("variants");
+    server.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [features]\nx = []\n",
+    );
+    server.write(
+        "app/src/main.rs",
+        "fn main() { println!(\"x is {}\", cfg!(feature = \"x\")); }\n",
+    );
+    let printed = |features: &[&str]| {
+        let command = [&["build", "-p", "app"], features].concat();
+        let built = server.build(&["--link", "here"], &command);
+        assert_eq!(built.code, 0, "{}", built.log);
+        server.link_and_run(built.only("bin"))
+    };
+    assert_eq!(printed(&[]), "x is false\n");
+    assert_eq!(printed(&["--features", "x"]), "x is true\n");
+    // Cargo still has this one and links nothing.
+    assert_eq!(printed(&[]), "x is false\n");
+}
+
+#[test]
+fn an_example_may_have_the_name_of_a_program() {
+    let server = Server::new("example");
+    server.write("app/src/main.rs", "fn main() { println!(\"program\"); }\n");
+    server.write(
+        "app/examples/app.rs",
+        "fn main() { println!(\"example\"); }\n",
+    );
+    let built = server.build(&["--link", "here"], &["build", "--bins", "--examples"]);
+    assert_eq!(built.code, 0, "{}", built.log);
+    assert_eq!(built.made.len(), 2, "{:?}", built.made);
+    for made in &built.made {
+        let is_example = made["file"].as_str().unwrap().contains("/examples/");
+        let expected = if is_example { "example\n" } else { "program\n" };
+        assert_eq!(server.link_and_run(made), expected);
+    }
+    assert_ne!(built.made[0]["capture"], built.made[1]["capture"]);
+}
+
+#[test]
+fn links_are_captured_when_the_project_sets_a_build_folder() {
+    let server = Server::new("build-dir");
+    server.write(".cargo/config.toml", "[build]\nbuild-dir = \"elsewhere\"\n");
+    let built = server.build(&["--link", "here"], &["build"]);
+    assert_eq!(built.code, 0, "{}", built.log);
+    assert_eq!(
+        server.link_and_run(built.only("bin")),
+        "install 0 macro 7\n"
+    );
+    assert!(!server.dir.join("src/elsewhere").exists());
+}
+
+#[test]
 fn crates_above_a_private_edit_are_skipped() {
     let server = Server::new("skip");
     let package = |name: &str, dependencies: &str| {

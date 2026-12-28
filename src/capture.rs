@@ -16,6 +16,8 @@ pub const DIR: &str = "CARGO_SPEEDUP_CAPTURE";
 pub const ONLY: &str = "CARGO_SPEEDUP_CAPTURE_ONLY";
 /// A recorded link leaves this and its id in place of the output file.
 pub const MARKER: &str = "cargo-speedup-capture:";
+/// How much of a hash goes into a file name: enough to tell files apart.
+const HASH_DIGITS: usize = 16;
 
 // Read only by a later caller and by the Unix test.
 #[cfg_attr(not(all(test, unix)), expect(dead_code))]
@@ -101,10 +103,7 @@ fn split_prefix(arg: &str) -> (&str, &str) {
 pub fn record(args: &[String], dir: &Path) -> Result<()> {
     let args = expand(args)?;
     let out = Path::new(output_of(&args).context("the linker got no -o")?);
-    let id = out
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("odd output name")?;
+    let id = link_id(out)?;
     let folders = search_folders(&args);
     let mut entries = Vec::new();
     let mut rest = args.iter();
@@ -135,6 +134,18 @@ pub fn record(args: &[String], dir: &Path) -> Result<()> {
     fs::write(out, format!("{MARKER}{id}")).with_context(|| out.display().to_string())
 }
 
+/// Names a link after its output. Cargo may give variants of a program the same
+/// file name in different folders, so the path is part of the id.
+fn link_id(out: &Path) -> Result<String> {
+    let name = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("odd output name")?;
+    let path = std::path::absolute(out)?;
+    let hash = blake3::hash(path.as_os_str().as_encoded_bytes()).to_string();
+    Ok(format!("{name}-{}", &hash[..HASH_DIGITS]))
+}
+
 /// The folders that `-L <path>` and `-L<path>` name.
 fn search_folders(args: &[String]) -> Vec<&Path> {
     let mut folders = Vec::new();
@@ -162,7 +173,7 @@ fn store(file: &Path, inputs: &Path) -> Result<String> {
     let name = file.file_name().context("an input without a name")?;
     let name = format!(
         "{}-{}",
-        &hash[..16],
+        &hash[..HASH_DIGITS],
         name.to_str().context("odd input name")?
     );
     let stored = inputs.join(&name);
@@ -275,7 +286,9 @@ mod tests {
         arg.replace('\\', "\\\\").replace(' ', "\\ ")
     }
 
-    fn entries(dir: &Path, id: &str) -> Vec<Json> {
+    /// What was recorded when `out` was linked.
+    fn entries(dir: &Path, out: &Path) -> Vec<Json> {
+        let id = captured_id(out).unwrap().unwrap();
         let record = fs::read(dir.join("links").join(format!("{id}.json"))).unwrap();
         serde_json::from_slice(&record).unwrap()
     }
@@ -315,7 +328,7 @@ mod tests {
         assert_eq!(names.len(), 2);
         let stored = |end: &str| names.iter().find(|n| n.ends_with(end)).unwrap();
         assert_eq!(
-            entries(&capture, "app-0123"),
+            entries(&capture, &dir.join("app-0123")),
             [
                 json!({"arg": "-o"}),
                 json!({"output": true}),
@@ -351,7 +364,7 @@ mod tests {
         assert_eq!(names.len(), 1);
         assert!(names[0].ends_with("-libz1.a"));
         assert_eq!(
-            entries(&capture, "app")[2..],
+            entries(&capture, &dir.join("app"))[2..],
             [
                 json!({"input": names[0], "prefix": ""}),
                 json!({"arg": "-lSystem"}),
@@ -369,7 +382,7 @@ mod tests {
         let recorded = |content: &str| {
             fs::write(&object, content).unwrap();
             record(&args, &capture).unwrap();
-            entries(&capture, "app")[2]["input"].clone()
+            entries(&capture, &dir.join("app"))[2]["input"].clone()
         };
 
         let old = recorded("aaaa");
@@ -385,12 +398,17 @@ mod tests {
     #[test]
     fn marker_names_the_link() {
         let dir = scratch("marker");
-        let (out, other) = (dir.join("app-4567"), dir.join("other"));
+        let (out, other) = (dir.join("app"), dir.join("other"));
+        let same_name = dir.join("variant").join("app");
+        fs::create_dir_all(dir.join("variant")).unwrap();
         fs::write(&other, "ordinary").unwrap();
 
         record(&["-o".into(), text(&out)], &dir.join("capture")).unwrap();
+        record(&["-o".into(), text(&same_name)], &dir.join("capture")).unwrap();
 
-        assert_eq!(captured_id(&out).unwrap().as_deref(), Some("app-4567"));
+        let id = captured_id(&out).unwrap().unwrap();
+        assert!(id.starts_with("app-"), "{id}");
+        assert_ne!(captured_id(&same_name).unwrap(), Some(id));
         assert_eq!(captured_id(&other).unwrap(), None);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -411,7 +429,8 @@ mod tests {
         let linked = |code: &str| {
             fs::write(&source, code).unwrap();
             record(&["-o".into(), text(&out), text(&source)], &capture).unwrap();
-            replay(&capture, "app", &out).unwrap()
+            let id = captured_id(&out).unwrap().unwrap();
+            replay(&capture, &id, &out).unwrap()
         };
 
         assert!(matches!(
