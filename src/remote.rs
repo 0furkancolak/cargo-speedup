@@ -1087,9 +1087,10 @@ impl Server<'_> {
         }
         let mut ssh = Command::new("ssh");
         ssh.args(SSH_OPTIONS);
-        if std::io::stdin().is_terminal() {
-            // A terminal there, so that Ctrl-C and prompts work. The log level
-            // hides the note that ssh prints when it closes.
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            // A terminal there, so that Ctrl-C and prompts work. Not with output
+            // elsewhere: a terminal mixes stderr into it. The log level hides
+            // the note that ssh prints when it closes.
             ssh.args(["-t", "-o", "LogLevel=ERROR"]);
         }
         let status = ssh.args([self.host, &command]).status().context("ssh")?;
