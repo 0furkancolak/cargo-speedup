@@ -304,3 +304,471 @@ fn check_reports_the_rust_of_the_project() {
     assert_eq!(check(&server.target), expected);
     assert_eq!(check("no-such-target")["has_target"], false);
 }
+
+/// The name that the client gives the build machine.
+const HOST: &str = "builder";
+
+/// A checkout on the client, and a build machine behind an `ssh` that runs its
+/// command on this machine, in another home folder.
+struct Client {
+    dir: PathBuf,
+    target: String,
+}
+
+struct Ran {
+    code: Option<i32>,
+    log: String,
+}
+
+impl Client {
+    /// app -> mid -> low; `app` prints what `low` returns. `other` stands alone.
+    fn new(name: &str) -> Self {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("client")
+            .join(name);
+        let _ = fs::remove_dir_all(&dir);
+        let client = Self {
+            dir,
+            target: rustc_field("host: "),
+        };
+        for folder in ["home/.ssh", "bin", "server/.cargo/bin"] {
+            fs::create_dir_all(client.dir.join(folder)).unwrap();
+        }
+        client.serve_with(&format!(
+            "cd '{0}' && HOME='{0}' exec sh -c \"$*\"",
+            client.server_home().display()
+        ));
+        let speedup = client.server_home().join(".cargo/bin/cargo-speedup");
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_cargo-speedup"), speedup).unwrap();
+
+        let package = |name: &str, dependencies: &str| {
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [dependencies]\n{dependencies}"
+            )
+        };
+        client.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"app\", \"mid\", \"low\", \"other\"]\nresolver = \"2\"\n",
+        );
+        client.write(".gitignore", "/target\n");
+        client.write("low/Cargo.toml", &package("low", ""));
+        client.write("low/src/lib.rs", "pub fn low() -> u32 { 7 }\n");
+        client.write(
+            "mid/Cargo.toml",
+            &package("mid", "low = { path = \"../low\" }\n"),
+        );
+        client.write("mid/src/lib.rs", "pub fn mid() -> u32 { low::low() }\n");
+        client.write(
+            "app/Cargo.toml",
+            &package("app", "mid = { path = \"../mid\" }\n"),
+        );
+        client.write(
+            "app/src/main.rs",
+            "fn main() { println!(\"{}\", mid::mid()); }\n",
+        );
+        client.write("other/Cargo.toml", &package("other", ""));
+        client.write("other/src/main.rs", "fn main() {}\n");
+        client.git(&["init", "-q"]);
+        client
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.join("project")
+    }
+
+    fn server_home(&self) -> PathBuf {
+        self.dir.join("server")
+    }
+
+    /// The only project folder on the build machine.
+    fn server_source(&self) -> PathBuf {
+        let projects = self.server_home().join(".cache/cargo-speedup");
+        let found: Vec<_> = fs::read_dir(projects).unwrap().collect();
+        assert_eq!(found.len(), 1);
+        found[0].as_ref().unwrap().path().join("src")
+    }
+
+    /// Installs an `ssh` that skips its options and the host, writes down the
+    /// command, and then does `then`.
+    fn serve_with(&self, then: &str) {
+        let script = format!(
+            "while [ \"$1\" != {HOST} ]; do shift; done\nshift\n\
+             echo \"$*\" >> '{}'\n{then}\n",
+            self.dir.join("commands").display()
+        );
+        write_script(&self.dir.join("bin/ssh"), &script);
+    }
+
+    /// Everything that was sent to the build machine's shell.
+    fn commands(&self) -> String {
+        fs::read_to_string(self.dir.join("commands")).unwrap_or_default()
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        let path = self.root().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    /// A command as the user of the client would start it.
+    fn command(&self, program: &str) -> Command {
+        // Not rustup's `cargo`: it looks for its toolchains in the home folder.
+        let mut path = vec![
+            self.dir.join("bin"),
+            Path::new(&rustc_sysroot()).join("bin"),
+        ];
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let mut command = Command::new(program);
+        command
+            .current_dir(self.root())
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .env("HOME", self.dir.join("home"));
+        for name in [
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "CARGO_SPEEDUP_REMOTE",
+            "RUSTUP_TOOLCHAIN",
+        ] {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    fn git(&self, args: &[&str]) {
+        let ran = ran(self.command("git").args(args));
+        assert_eq!(ran.code, Some(0), "git {args:?}: {}", ran.log);
+    }
+
+    fn speedup(&self) -> Command {
+        let mut command = self.command(env!("CARGO_BIN_EXE_cargo-speedup"));
+        command.arg("speedup");
+        command
+    }
+
+    /// Runs `cargo speedup` with these arguments and the build machine.
+    fn remote(&self, args: &[&str]) -> Ran {
+        ran(self.speedup().args(args).args(["--remote", HOST]))
+    }
+
+    fn build(&self, args: &[&str]) -> Ran {
+        let built = self.remote(&[&["build"], args].concat());
+        assert_eq!(built.code, Some(0), "{}", built.log);
+        built
+    }
+
+    fn product(&self, name: &str) -> PathBuf {
+        self.root()
+            .join("target")
+            .join(&self.target)
+            .join("debug")
+            .join(name)
+    }
+
+    /// What `app` prints after a build by Cargo alone, on this machine.
+    fn output_of_a_local_build(&self) -> String {
+        let built = ran(self
+            .command("cargo")
+            .args(["build", "--target-dir", "target/local"]));
+        assert_eq!(built.code, Some(0), "{}", built.log);
+        output_of(&self.root().join("target/local/debug/app"))
+    }
+}
+
+fn ran(command: &mut Command) -> Ran {
+    let out = command.output().unwrap();
+    Ran {
+        code: out.status.code(),
+        log: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+fn rustc_sysroot() -> String {
+    let out = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    let sysroot = String::from_utf8(out.stdout).unwrap();
+    sysroot.trim_end().to_string()
+}
+
+fn write_script(file: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::remove_file(file); // it may be a link to the real program
+    fs::write(file, format!("#!/bin/sh\n{text}")).unwrap();
+    fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn remote_build_makes_the_same_program() {
+    let client = Client::new("same");
+    let options = ["--link", "here", "--config", "env.NOTE=\"it's $(exit 9)\""];
+    client.build(&options);
+    assert_eq!(
+        output_of(&client.product("app")),
+        client.output_of_a_local_build()
+    );
+
+    client.write("low/src/lib.rs", "pub fn low() -> u32 { 80 }\n");
+    let second = client.build(&options);
+    assert!(second.log.contains("skipped"), "{}", second.log);
+    assert_eq!(output_of(&client.product("app")), "80\n");
+    assert_eq!(client.output_of_a_local_build(), "80\n");
+    let made_by_us = client.root().join("target/CACHEDIR.TAG");
+    assert!(made_by_us.is_file(), "local builds need it to skip crates");
+
+    client.write("low/src/lib.rs", "pub fn low() -> u32 { \"x\" }\n");
+    let broken = client.remote(&["build"]);
+    assert_eq!(broken.code, Some(101), "{}", broken.log);
+    assert!(broken.log.contains("mismatched types"), "{}", broken.log);
+}
+
+#[test]
+fn same_size_edit_in_the_same_second_is_seen() {
+    let client = Client::new("same-size");
+    let file = client.root().join("low/src/lib.rs");
+    for link in ["here", "there"] {
+        client.write("low/src/lib.rs", "pub fn low() -> u32 { 7 }\n");
+        client.build(&["--link", link]);
+        assert_eq!(output_of(&client.product("app")), "7\n");
+
+        let before = fs::metadata(&file).unwrap().modified().unwrap();
+        client.write("low/src/lib.rs", "pub fn low() -> u32 { 8 }\n");
+        let edited = fs::File::options().write(true).open(&file).unwrap();
+        edited.set_modified(before).unwrap();
+        client.build(&["--link", link]);
+        assert_eq!(output_of(&client.product("app")), "8\n", "{link}");
+    }
+}
+
+#[test]
+fn ignored_and_deleted_files_are_not_on_the_server() {
+    let client = Client::new("ignored");
+    // The target folder is not in here: it must stay at home all the same.
+    client.write(".gitignore", ".env\n*.secret\n/private/\n");
+    let ignored = [
+        ".env",
+        "low/.env",
+        "private/key",
+        "untracked/.env",
+        "a*b?c[d].secret",
+        "back\\slash.secret",
+        "back\\slash*.secret",
+        "two\nlines.secret",
+        "ends with a return\r.secret",
+        // On macOS, Git would list this name with the accent composed.
+        "e\u{301}.secret",
+    ];
+    for file in ignored {
+        client.write(file, "secret");
+    }
+    client.write("untracked/plain", "");
+    client.write("low/src/part2.rs", "");
+    client.build(&["--link", "here"]);
+    let source = client.server_source();
+    for file in ignored {
+        assert!(!source.join(file).exists(), "{file:?}");
+    }
+    for folder in [".git", "target"] {
+        assert!(!source.join(folder).exists(), "{folder}");
+    }
+    assert!(source.join("untracked/plain").exists());
+    assert!(source.join("low/src/part2.rs").exists());
+
+    fs::remove_file(client.root().join("low/src/part2.rs")).unwrap();
+    client.build(&["--link", "here"]);
+    assert!(!source.join("low/src/part2.rs").exists());
+}
+
+#[test]
+fn repositories_inside_the_repository_are_refused() {
+    let client = Client::new("submodules");
+    let refused = |why: &str| {
+        let built = client.remote(&["build"]);
+        assert_eq!(built.code, Some(1), "{}", built.log);
+        assert!(built.log.contains(why), "{}", built.log);
+        assert_eq!(client.commands(), "");
+    };
+    client.write("vendor/nested/.env", "secret");
+    client.write("vendor/nested/.gitignore", ".env\n");
+    client.git(&["init", "-q", "vendor/nested"]);
+    refused("vendor/nested/");
+
+    // Added like a file, which Git allows with a warning.
+    let commit = [
+        "-C",
+        "vendor/nested",
+        "-c",
+        "user.name=a",
+        "-c",
+        "user.email=a@example.com",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "a",
+    ];
+    client.git(&commit);
+    client.git(&["-c", "advice.addEmbeddedRepo=false", "add", "vendor/nested"]);
+    refused("vendor/nested");
+
+    client.git(&["rm", "-q", "-f", "--cached", "vendor/nested"]);
+    fs::remove_dir_all(client.root().join("vendor")).unwrap();
+    client.write(".gitmodules", "");
+    refused("submodules");
+}
+
+#[test]
+fn unreachable_server_does_not_build_locally() {
+    let client = Client::new("unreachable");
+    client.serve_with("exit 255");
+    let built = client.remote(&["build"]);
+    assert_eq!(built.code, Some(1), "{}", built.log);
+    assert!(built.log.contains(HOST), "{}", built.log);
+    assert!(!client.root().join("target").join(&client.target).exists());
+    assert!(!client.root().join("target/debug").exists());
+}
+
+#[test]
+fn a_build_in_a_member_builds_that_member() {
+    let client = Client::new("member");
+    let in_app = |args: &[&str]| {
+        let ran = ran(client
+            .speedup()
+            .args(args)
+            .current_dir(client.root().join("app"))
+            .env("CARGO_SPEEDUP_REMOTE", HOST));
+        assert_eq!(ran.code, Some(0), "{}", ran.log);
+        ran
+    };
+    let checked = in_app(&["check"]);
+    assert!(checked.log.contains("Checking app"), "{}", checked.log);
+    assert!(!checked.log.contains("Checking other"), "{}", checked.log);
+    assert!(!client.product("").exists());
+
+    // The same platform on both sides: the program is linked there.
+    in_app(&["build"]);
+    assert_eq!(output_of(&client.product("app")), "7\n");
+    assert!(!client.product("other").exists());
+    let capture = client.root().join("target/cargo-speedup-remote/capture");
+    assert!(!capture.exists());
+
+    let sent = client.commands();
+    in_app(&["build", "--remote="]);
+    assert_eq!(client.commands(), sent, "an empty name means this machine");
+    assert!(client.root().join("target/debug/app").is_file());
+}
+
+#[test]
+fn the_release_is_asked_for_when_the_default_rust_differs() {
+    let client = Client::new("toolchain");
+    let rustc = client.server_home().join(".cargo/bin/rustc");
+    let sysroot = rustc_sysroot();
+    let real = format!("exec '{sysroot}/bin/rustc' \"$@\"");
+    let old = "echo 'release: 1.0.0'; echo 'commit-hash: old'";
+    let release = rustc_field("release: ");
+    write_script(
+        &rustc,
+        &format!("if [ \"$RUSTUP_TOOLCHAIN\" = '{release}' ]; then {real}; fi\n{old}\n"),
+    );
+    client.build(&[]);
+    assert_eq!(output_of(&client.product("app")), "7\n");
+    let commands = client.commands();
+    let ours = commands.lines().filter(|c| c.contains(" cargo-speedup "));
+    assert!(ours.clone().count() >= 3, "{commands}");
+    for command in ours {
+        assert!(command.contains("RUSTUP_AUTO_INSTALL=0"), "{command}");
+    }
+
+    write_script(&rustc, old);
+    let built = client.remote(&["build"]);
+    assert_eq!(built.code, Some(1), "{}", built.log);
+    let install = format!(
+        "ssh {HOST} rustup toolchain install {release} --profile minimal -t {}",
+        client.target
+    );
+    assert!(built.log.contains(&install), "{}", built.log);
+}
+
+#[test]
+fn a_server_that_cannot_build_is_reported() {
+    let client = Client::new("server-state");
+    let speedup = client.server_home().join(".cargo/bin/cargo-speedup");
+    let answer = |change: (&str, Json)| {
+        let mut answer = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "host": client.target,
+            "release": rustc_field("release: "),
+            "commit": rustc_field("commit-hash: "),
+            "has_target": true,
+            "has_cc": true,
+        });
+        let (field, value) = change;
+        answer[field] = value;
+        write_script(&speedup, &format!("echo '{answer}'\n"));
+        let built = client.remote(&["build"]);
+        assert_eq!(built.code, Some(1), "{}", built.log);
+        built.log
+    };
+    let log = answer(("version", "0.0.1".into()));
+    assert!(log.contains("0.0.1"), "{log}");
+    let log = answer(("has_target", false.into()));
+    assert!(log.contains("rustup target add"), "{log}");
+    let log = answer(("has_cc", false.into()));
+    assert!(log.contains("`cc`"), "{log}");
+    assert!(!client.commands().contains("remote-build"));
+
+    fs::remove_file(&speedup).unwrap();
+    let hidden = "PATH=/usr/bin:/bin";
+    client.serve_with(&format!(
+        "cd '{0}' && HOME='{0}' {hidden} exec sh -c \"$*\"",
+        client.server_home().display()
+    ));
+    let built = client.remote(&["build"]);
+    assert_eq!(built.code, Some(1), "{}", built.log);
+    assert!(built.log.contains("not installed"), "{}", built.log);
+}
+
+#[test]
+fn unsupported_requests_do_not_reach_the_server() {
+    let client = Client::new("unsupported");
+    for args in [
+        &["run"][..],
+        &["test"],
+        &["build", "--run-there"],
+        &["build", "--release"],
+        &["build", "--profile=release"],
+        &["check", "--target", "x"],
+    ] {
+        let ran = client.remote(args);
+        assert_eq!(ran.code, Some(1), "{args:?}: {}", ran.log);
+        assert!(ran.log.contains("not supported"), "{args:?}: {}", ran.log);
+    }
+    assert_eq!(client.commands(), "");
+}
+
+#[test]
+fn a_second_build_of_the_checkout_waits() {
+    let client = Client::new("lock");
+    client.build(&["--link", "here"]);
+    let sent = client.commands();
+    let lock = client.root().join("target/cargo-speedup-remote/lock");
+    let held = fs::File::open(&lock).unwrap();
+    held.lock().unwrap();
+
+    let mut second = client
+        .speedup()
+        .args(["build", "--link", "here", "--remote", HOST])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = std::io::BufReader::new(second.stderr.take().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut log, &mut line).unwrap();
+    assert!(line.contains("waiting"), "{line}");
+    assert_eq!(client.commands(), sent);
+    held.unlock().unwrap();
+    std::io::Read::read_to_string(&mut log, &mut line).unwrap();
+    assert!(second.wait().unwrap().success(), "{line}");
+    assert!(client.commands().len() > sent.len());
+}

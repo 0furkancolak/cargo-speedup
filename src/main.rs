@@ -6,6 +6,7 @@ mod cli;
 mod interface;
 mod measure;
 mod project;
+mod remote;
 mod rlib;
 mod search;
 mod serve;
@@ -49,7 +50,7 @@ fn run() -> Result<()> {
         }
         Action::Build(args) => std::process::exit(build::run(&args)?),
         Action::Run(opts) => tune(&opts)?,
-        Action::RemoteCheck { dir, target } => serve::check(&dir, &target)?,
+        Action::RemoteCheck { dir, cwd, target } => serve::check(&dir, &cwd, &target)?,
         Action::RemoteBuild(request) => serve::build(&request)?,
     }
     Ok(())

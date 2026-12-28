@@ -1,5 +1,6 @@
 //! Records a link step on one machine and repeats it on another.
 
+use crate::project::stdout;
 use crate::wrapper::{UNDEFINED, hash_file};
 use anyhow::{Context, Result};
 use serde_json::{Value as Json, json};
@@ -19,8 +20,6 @@ pub const MARKER: &str = "cargo-speedup-capture:";
 /// How much of a hash goes into a file name: enough to tell files apart.
 const HASH_DIGITS: usize = 16;
 
-// Read only by a later caller and by the Unix test.
-#[cfg_attr(not(all(test, unix)), expect(dead_code))]
 pub enum Linked {
     Done,
     UndefinedSymbols(String),
@@ -199,8 +198,6 @@ pub fn captured_id(file: &Path) -> Result<Option<String>> {
 }
 
 /// Links what was recorded in `dir` under `id`, with this machine's `cc`.
-// Its only test needs a Unix compiler.
-#[cfg_attr(not(all(test, unix)), expect(dead_code))]
 pub fn replay(dir: &Path, id: &str, out: &Path) -> Result<Linked> {
     let mut part = out.as_os_str().to_owned();
     part.push(".linking");
@@ -216,6 +213,13 @@ pub fn replay(dir: &Path, id: &str, out: &Path) -> Result<Linked> {
             cc.arg(arg);
         } else {
             cc.arg(&part);
+        }
+    }
+    if cfg!(target_os = "macos") && std::env::var_os("SDKROOT").is_none() {
+        // As rustc does: `cc` may pick an SDK that its linker cannot read.
+        let sdk = stdout(Command::new("xcrun").args(["--sdk", "macosx", "--show-sdk-path"]));
+        if let Ok(sdk) = sdk {
+            cc.env("SDKROOT", sdk.trim_end());
         }
     }
     let done = cc.output().context("cc")?;

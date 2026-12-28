@@ -8,6 +8,12 @@ Like the Cargo command, but does not recompile the crates above an edited one
 when the edit cannot affect them. With --explain, shows what was compiled, what
 was skipped, and why.
 
+`build` and `check` can use another machine to compile; this one links:
+      --remote <HOST>            SSH name of the machine; `--remote=` for none
+                                 [default: $CARGO_SPEEDUP_REMOTE]
+      --link <here|there>        Where to link [default: there if both machines
+                                 have the same platform, else here]
+
 Usage: cargo speedup [OPTIONS] [-- <CARGO ARGS>]
        cargo speedup apply        Write the last result to your project
 
@@ -76,6 +82,7 @@ pub enum Action {
     // Run by the client of a remote build, not by people: not in the help.
     RemoteCheck {
         dir: PathBuf,
+        cwd: PathBuf,
         target: String,
     },
     RemoteBuild(RemoteBuild),
@@ -90,10 +97,22 @@ pub enum LinkAt {
     There,
 }
 
+impl LinkAt {
+    pub fn parse(value: &str) -> Result<Self> {
+        Ok(match value {
+            "here" => LinkAt::Here,
+            "there" => LinkAt::There,
+            v => bail!("cannot link `{v}`: use here or there"),
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct RemoteBuild {
     /// The project folder, with the source in `src`.
     pub dir: PathBuf,
+    /// Where the client runs the command, relative to `src`.
+    pub cwd: PathBuf,
     pub target: String,
     pub link_at: LinkAt,
     /// First forget the metadata that was kept from earlier builds.
@@ -214,34 +233,36 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Action> {
     Ok(Action::Run(o))
 }
 
-fn remote_check(args: impl Iterator<Item = String>) -> Result<Action> {
-    let args: Vec<String> = args.collect();
-    let [flag, dir, target] = args.as_slice() else {
-        bail!("`remote-check` needs --dir <DIR> <TARGET>");
-    };
-    if flag != "--dir" {
-        bail!("unknown option `{flag}` for `remote-check`");
+fn remote_check(mut args: impl Iterator<Item = String>) -> Result<Action> {
+    let (mut dir, mut cwd, mut target) = (None, PathBuf::new(), None);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--dir" => dir = Some(value()?.into()),
+            "--cwd" => cwd = value()?.into(),
+            other if other.starts_with('-') || target.is_some() => {
+                bail!("unknown option `{other}` for `remote-check`")
+            }
+            _ => target = Some(arg),
+        }
     }
     Ok(Action::RemoteCheck {
-        dir: dir.into(),
-        target: target.clone(),
+        dir: dir.context("`remote-check` needs --dir")?,
+        cwd,
+        target: target.context("`remote-check` needs a target")?,
     })
 }
 
 fn remote_build(mut args: impl Iterator<Item = String>) -> Result<Action> {
     let (mut dir, mut target, mut link_at, mut thaw) = (None, None, None, false);
+    let mut cwd = PathBuf::new();
     while let Some(arg) = args.next().filter(|a| a != "--") {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--dir" => dir = Some(value()?.into()),
+            "--cwd" => cwd = value()?.into(),
             "--target" => target = Some(value()?),
-            "--link" => {
-                link_at = Some(match value()?.as_str() {
-                    "here" => LinkAt::Here,
-                    "there" => LinkAt::There,
-                    v => bail!("cannot link `{v}`: use here or there"),
-                })
-            }
+            "--link" => link_at = Some(LinkAt::parse(&value()?)?),
             "--thaw" => thaw = true,
             other => bail!("unknown option `{other}` for `remote-build`"),
         }
@@ -252,6 +273,7 @@ fn remote_build(mut args: impl Iterator<Item = String>) -> Result<Action> {
         .context("`remote-build` needs build, check or test after `--`")?;
     Ok(Action::RemoteBuild(RemoteBuild {
         dir: dir.context("`remote-build` needs --dir")?,
+        cwd,
         target: target.context("`remote-build` needs --target")?,
         link_at: link_at.context("`remote-build` needs --link")?,
         thaw,
@@ -303,6 +325,8 @@ mod tests {
             "apply x",
             "-- --release",
             "remote-check x",
+            "remote-check --dir d",
+            "remote-check --dir d t u",
             "remote-build --dir d --target t --link here",
             "remote-build --dir d --target t --link here -- run",
             "remote-build --dir d --target t -- build",

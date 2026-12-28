@@ -37,13 +37,18 @@ pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 pub(crate) fn stdout(cmd: &mut Command) -> Result<String> {
+    Ok(String::from_utf8(output(cmd)?)?)
+}
+
+/// Like `stdout`, for text that may not be UTF-8.
+pub(crate) fn output(cmd: &mut Command) -> Result<Vec<u8>> {
     let out = cmd
         .output()
         .with_context(|| format!("could not run {cmd:?}"))?;
     if !out.status.success() {
         bail!("{cmd:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
     }
-    Ok(String::from_utf8(out.stdout)?)
+    Ok(out.stdout)
 }
 
 impl Project {

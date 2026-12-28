@@ -1,0 +1,636 @@
+//! The client of a remote build: another machine compiles, this one links.
+//! The other machine's side is in `serve`.
+
+use crate::capture::{self, Linked};
+use crate::cli::LinkAt;
+use crate::project::{canonical, cargo, output, stdout};
+use anyhow::{Context, Result, bail};
+use serde_json::Value as Json;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+/// Names the build machine when there is no `--remote`.
+pub const HOST: &str = "CARGO_SPEEDUP_REMOTE";
+
+/// Keeps one connection open for all the steps of a build, and for the next one.
+const SSH_OPTIONS: [&str; 6] = [
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    "ControlPersist=60",
+    "-o",
+    "ControlPath=~/.ssh/cargo-speedup-%C",
+];
+
+/// Cargo options that would change what is built, or where to.
+const UNSUPPORTED: [&str; 7] = [
+    "--release",
+    "-r",
+    "--profile",
+    "--target",
+    "--target-dir",
+    "--manifest-path",
+    "--message-format",
+];
+
+/// `ssh` exits with this when it, and not the command, failed.
+const SSH_FAILED: i32 = 255;
+/// A shell exits with this when there is no such program.
+const NOT_FOUND: i32 = 127;
+/// How much of a hash names a project: enough to tell projects apart.
+const HASH_DIGITS: usize = 16;
+
+#[derive(Debug)]
+pub struct Remote {
+    pub host: String,
+    pub link_at: Option<LinkAt>,
+    pub run_there: bool,
+}
+
+/// Splits our options from Cargo's. Without a host, the build is a local one.
+pub fn take_options(
+    args: &[String],
+    env_host: Option<String>,
+) -> Result<(Option<Remote>, Vec<String>)> {
+    let (mut host, mut link_at, mut run_there) = (env_host, None, false);
+    let mut rest = Vec::new();
+    let mut args = args.iter().cloned();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            rest.push(arg);
+            rest.extend(args);
+            break;
+        }
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| args.next())
+                .with_context(|| format!("{name} needs a value"))
+        };
+        match name {
+            "--remote" => host = Some(value()?),
+            "--link" => link_at = Some(LinkAt::parse(&value()?)?),
+            "--run-there" if inline.is_none() => run_there = true,
+            _ => rest.push(arg),
+        }
+    }
+    let Some(host) = host.filter(|h| !h.is_empty()) else {
+        if link_at.is_some() || run_there {
+            bail!("--link and --run-there need --remote <HOST>");
+        }
+        return Ok((None, rest));
+    };
+    if host.starts_with('-') || host.contains(char::is_whitespace) {
+        bail!("`{host}` is not the name of an SSH host");
+    }
+    let remote = Remote {
+        host,
+        link_at,
+        run_there,
+    };
+    Ok((Some(remote), rest))
+}
+
+/// Builds on the remote machine and returns the exit code for the user.
+/// `args` starts with the Cargo command.
+pub fn run(remote: &Remote, args: &[String]) -> Result<i32> {
+    refuse_unsupported(remote, args)?;
+    let checkout = Checkout::find()?;
+    let rust = Rust::find()?;
+
+    let local_dir = checkout.target_dir.join("cargo-speedup-remote");
+    create_target_dir(&checkout.target_dir)?;
+    fs::create_dir_all(&local_dir)?;
+    let _lock = lock(&local_dir.join("lock"))?;
+
+    let mut server = Server {
+        host: &remote.host,
+        dir: checkout.dir_on_server(),
+        cwd: &checkout.cwd,
+        toolchain: None,
+    };
+    server.send(&checkout, &local_dir.join("exclude"))?;
+    let has_same_platform = server.prepare(&rust)?;
+    let link_at = match remote.link_at {
+        Some(LinkAt::There) if !has_same_platform => {
+            bail!("--link there is not supported yet when the two machines differ")
+        }
+        Some(wanted) => wanted,
+        None if has_same_platform => LinkAt::There,
+        None => LinkAt::Here,
+    };
+    let answer = server.build(&rust.host, link_at, args)?;
+    let code = answer["code"].as_i64().context("no exit code")?;
+    if code != 0 {
+        return Ok(i32::try_from(code)?);
+    }
+    let made = answer["made"].as_array().context("no list of files")?;
+    finish(&server, &checkout.target_dir, &local_dir, made)
+}
+
+fn refuse_unsupported(remote: &Remote, args: &[String]) -> Result<()> {
+    if cfg!(windows) {
+        bail!("remote builds are not supported on Windows");
+    }
+    if remote.run_there {
+        bail!("--run-there is not supported yet");
+    }
+    let command = args.first().context("no Cargo command")?;
+    if command == "run" || command == "test" {
+        bail!("`{command}` is not supported yet on a remote machine; use `--remote=` to stay here");
+    }
+    for arg in args.iter().take_while(|a| *a != "--") {
+        let name = arg.split('=').next().unwrap_or(arg);
+        if UNSUPPORTED.contains(&name) {
+            bail!(
+                "`{name}` is not supported in a remote build, which makes the dev profile \
+                 for this machine; use `--remote=` to build here"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The Git working tree that the command runs in.
+struct Checkout {
+    root: PathBuf,
+    /// Where the command runs, relative to `root`.
+    cwd: String,
+    target_dir: PathBuf,
+}
+
+impl Checkout {
+    fn find() -> Result<Self> {
+        // Only Git knows which files are private to this machine.
+        let found =
+            stdout(Command::new("git").args(["rev-parse", "--show-toplevel", "--show-prefix"]))
+                .context("a remote build needs a Git repository")?;
+        let mut lines = found.lines();
+        let root = canonical(Path::new(lines.next().context("no top level")?))?;
+        let cwd = lines.next().unwrap_or_default().to_string();
+        refuse_inner_repositories(&root)?;
+        let metadata = stdout(cargo().args(["metadata", "--format-version=1", "--no-deps"]))?;
+        let metadata: Json = serde_json::from_str(&metadata)?;
+        let target_dir = metadata["target_directory"].as_str();
+        Ok(Self {
+            root,
+            cwd,
+            target_dir: target_dir.context("no target directory")?.into(),
+        })
+    }
+
+    /// Relative to the home folder, which is where SSH starts.
+    fn dir_on_server(&self) -> String {
+        let hash = blake3::hash(self.root.as_os_str().as_encoded_bytes()).to_string();
+        format!(".cache/cargo-speedup/{}", &hash[..HASH_DIGITS])
+    }
+
+    /// The rsync patterns for everything that must stay on this machine.
+    fn excluded(&self) -> Result<Vec<u8>> {
+        // Git never lists its own folders, not even one in a subfolder.
+        let mut patterns = b".git\n".to_vec();
+        // The user may not have told Git to ignore this one.
+        if let Ok(target) = canonical(&self.target_dir)?.strip_prefix(&self.root) {
+            patterns.extend(exclude_pattern(target.as_os_str().as_encoded_bytes()));
+        }
+        let ignored = git(
+            &self.root,
+            &["-oi", "--exclude-standard", "--directory", "-z"],
+        )?;
+        for path in entries(&ignored) {
+            patterns.extend(exclude_pattern(path));
+        }
+        Ok(patterns)
+    }
+}
+
+/// Runs `git ls-files`, for the paths below `root`.
+fn git(root: &Path, options: &[&str]) -> Result<Vec<u8>> {
+    let mut git = Command::new("git");
+    // rsync compares names byte by byte, so Git must not normalize them.
+    git.args(["-c", "core.precomposeunicode=false", "ls-files"]);
+    output(git.current_dir(root).args(options))
+}
+
+/// The entries of a list that Git wrote with `-z`.
+fn entries(list: &[u8]) -> impl Iterator<Item = &[u8]> {
+    list.split(|byte| *byte == 0).filter(|e| !e.is_empty())
+}
+
+/// Git does not say which files another repository ignores, so a secret in one
+/// would be sent.
+fn refuse_inner_repositories(root: &Path) -> Result<()> {
+    if root.join(".gitmodules").exists() {
+        bail!("remote builds do not support Git submodules yet");
+    }
+    let untracked = git(root, &["-o", "--exclude-standard", "-z"])?;
+    let untracked = entries(&untracked).find(|path| path.ends_with(b"/"));
+    let tracked = git(root, &["-s", "-z"])?;
+    // The mode of a commit of another repository.
+    let tracked = entries(&tracked).find(|entry| entry.starts_with(b"160000 "));
+    if let Some(inner) = untracked.or(tracked) {
+        bail!(
+            "remote builds do not support a Git repository inside another one: {}",
+            String::from_utf8_lossy(inner)
+        );
+    }
+    Ok(())
+}
+
+/// One line of an rsync exclude list that matches just this path.
+fn exclude_pattern(path: &[u8]) -> Vec<u8> {
+    let is_wildcard = |byte: &u8| b"*?[\n\r".contains(byte);
+    // rsync only reads a backslash as an escape next to a wildcard.
+    let needs_escapes = path.iter().any(is_wildcard);
+    let mut pattern = b"/".to_vec();
+    for byte in path {
+        match byte {
+            // The list has no way to write these; `?` matches any character.
+            b'\n' | b'\r' => pattern.push(b'?'),
+            b'*' | b'?' | b'[' | b'\\' if needs_escapes => pattern.extend([b'\\', *byte]),
+            _ => pattern.push(*byte),
+        }
+    }
+    pattern.push(b'\n');
+    pattern
+}
+
+/// Creates the target folder as Cargo does. Cargo only marks a folder that it
+/// creates itself, and without the mark local builds would skip no crates.
+fn create_target_dir(dir: &Path) -> Result<()> {
+    if dir.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+    let mark = "Signature: 8a477f597d28d172789f06886806bc55\n\
+                # This file is a cache directory tag created by cargo-speedup.\n\
+                # For information about cache directory tags see https://bford.info/cachedir/\n";
+    Ok(fs::write(dir.join("CACHEDIR.TAG"), mark)?)
+}
+
+/// Waits until no other remote build uses this target folder.
+fn lock(file: &Path) -> Result<File> {
+    let lock = File::create(file).with_context(|| file.display().to_string())?;
+    if lock.try_lock().is_err() {
+        eprintln!("cargo-speedup: waiting for another remote build");
+        lock.lock().with_context(|| file.display().to_string())?;
+    }
+    Ok(lock)
+}
+
+/// The Rust that this machine uses for the project.
+struct Rust {
+    host: String,
+    release: String,
+    commit: String,
+}
+
+impl Rust {
+    fn find() -> Result<Self> {
+        let version = stdout(Command::new("rustc").arg("-vV"))?;
+        let field = |name: &str| {
+            let value = version.lines().find_map(|l| l.strip_prefix(name));
+            value
+                .map(str::to_string)
+                .with_context(|| format!("no `{name}` in rustc -vV"))
+        };
+        let rust = Self {
+            host: field("host: ")?,
+            release: field("release: ")?,
+            commit: field("commit-hash: ")?,
+        };
+        if rust.release.contains('-') {
+            bail!("remote builds need stable Rust, not {}", rust.release);
+        }
+        Ok(rust)
+    }
+
+    /// `check` is the answer of `remote-check`.
+    fn is_same_as(&self, check: &Json) -> bool {
+        check["release"] == self.release.as_str() && check["commit"] == self.commit.as_str()
+    }
+}
+
+/// The project on the build machine.
+struct Server<'a> {
+    host: &'a str,
+    dir: String,
+    /// Where the command runs, relative to the source.
+    cwd: &'a str,
+    /// Used instead of the one that the project gets there by itself.
+    toolchain: Option<String>,
+}
+
+impl Server<'_> {
+    /// Makes the source there the same as here.
+    fn send(&self, checkout: &Checkout, exclude_list: &Path) -> Result<()> {
+        let source = format!("{}/src", self.dir);
+        let made = self.ssh(&format!("mkdir -p {}", shell_quote(&source)))?;
+        if !made.status.success() {
+            bail!("could not create {source} on {}", self.host);
+        }
+        fs::write(exclude_list, checkout.excluded()?)?;
+        let mut from = checkout.root.clone().into_os_string();
+        from.push("/");
+        let mut rsync = self.rsync();
+        // Without `-t`: Cargo there compares times with those of its last
+        // build, so a file that changed must be new by that machine's clock.
+        rsync
+            .args(["-rlpz", "--checksum", "--delete"])
+            .args(["--exclude", "/.git", "--exclude-from"])
+            .arg(exclude_list)
+            .arg(from)
+            .arg(format!("{}:{source}/", self.host));
+        run_rsync(rsync)
+    }
+
+    /// Finds a Rust there that is the same as ours, and says if the machine
+    /// has our platform too.
+    fn prepare(&mut self, rust: &Rust) -> Result<bool> {
+        let host = self.host;
+        let (release, target) = (&rust.release, &rust.host);
+        let mut found = self.check(target)?;
+        if !rust.is_same_as(&found) {
+            self.toolchain = Some(release.clone());
+            found = self.check(target)?;
+        }
+        let install =
+            format!("ssh {host} rustup toolchain install {release} --profile minimal -t {target}");
+        if !rust.is_same_as(&found) {
+            bail!("{host} does not have the same Rust, {release}. To install it:\n  {install}");
+        }
+        if found["has_target"] != true {
+            let add = format!(
+                "cd {} && rustup target add {target}",
+                shell_quote(&format!("{}/src/{}", self.dir, self.cwd))
+            );
+            let fix = match self.toolchain {
+                Some(_) => install,
+                None => format!("ssh {host} {}", shell_quote(&add)),
+            };
+            bail!("{host} cannot build for {target} yet. To install what is missing:\n  {fix}");
+        }
+        if found["has_cc"] != true {
+            bail!(
+                "{host} has no C compiler: build scripts and proc macros need `cc` there. \
+                 On Debian and Ubuntu it is in the package `gcc`"
+            );
+        }
+        Ok(found["host"] == target.as_str())
+    }
+
+    fn check(&self, target: &str) -> Result<Json> {
+        let answer = self.speedup(&[
+            "remote-check",
+            "--dir",
+            &self.dir,
+            "--cwd",
+            self.cwd,
+            target,
+        ])?;
+        let (ours, theirs) = (env!("CARGO_PKG_VERSION"), &answer["version"]);
+        if theirs != ours {
+            bail!(
+                "{} has cargo-speedup {theirs}, but this is {ours}; both must be the same",
+                self.host
+            );
+        }
+        Ok(answer)
+    }
+
+    fn build(&self, target: &str, link_at: LinkAt, args: &[String]) -> Result<Json> {
+        let link = match link_at {
+            LinkAt::Here => "here",
+            LinkAt::There => "there",
+        };
+        let mut command = vec![
+            "remote-build",
+            "--dir",
+            &self.dir,
+            "--cwd",
+            self.cwd,
+            "--target",
+            target,
+            "--link",
+            link,
+            "--",
+        ];
+        command.extend(args.iter().map(String::as_str));
+        self.speedup(&command)
+    }
+
+    /// Runs `cargo-speedup` there and reads the last line that it prints.
+    fn speedup(&self, args: &[&str]) -> Result<Json> {
+        // `env`, as not every login shell knows `NAME=value command`.
+        let mut command = r#"env PATH="$HOME/.cargo/bin:$PATH" RUSTUP_AUTO_INSTALL=0"#.to_string();
+        if let Some(toolchain) = &self.toolchain {
+            command += &format!(" RUSTUP_TOOLCHAIN={}", shell_quote(toolchain));
+        }
+        command += " cargo-speedup";
+        for arg in args {
+            command += &format!(" {}", shell_quote(arg));
+        }
+        let done = self.ssh(&command)?;
+        let (host, version) = (self.host, env!("CARGO_PKG_VERSION"));
+        if done.status.code() == Some(NOT_FOUND) {
+            bail!("cargo-speedup is not installed on {host}; it needs version {version}");
+        }
+        if !done.status.success() {
+            bail!("cargo-speedup failed on {host}; it needs version {version} there");
+        }
+        let printed = String::from_utf8(done.stdout)?;
+        let answer = printed.lines().last().unwrap_or_default();
+        serde_json::from_str(answer).with_context(|| format!("odd answer from {host}: {answer}"))
+    }
+
+    /// Runs a command there. Quote what comes from the user with `shell_quote`.
+    fn ssh(&self, command: &str) -> Result<Output> {
+        let done = Command::new("ssh")
+            .args(SSH_OPTIONS)
+            .args([self.host, command])
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()
+            .context("ssh")?;
+        if done.status.code() == Some(SSH_FAILED) {
+            bail!("the SSH connection to {} failed", self.host);
+        }
+        Ok(done)
+    }
+
+    fn rsync(&self) -> Command {
+        let mut rsync = Command::new("rsync");
+        rsync
+            .arg("-e")
+            .arg(format!("ssh {}", SSH_OPTIONS.join(" ")));
+        rsync
+    }
+
+    /// Gets the recorded links and their inputs.
+    fn fetch_capture(&self, to: &Path) -> Result<()> {
+        // rsync compares size and time, and a new record may have both of the
+        // old one. An input has its content in its name.
+        let links = to.join("links");
+        if links.exists() {
+            fs::remove_dir_all(links)?;
+        }
+        let mut rsync = self.rsync();
+        rsync
+            .args(["-rlptz", "--delete"])
+            .arg(format!("{}:{}/capture/", self.host, self.dir))
+            .arg(to);
+        run_rsync(rsync)
+    }
+
+    /// Gets a finished file; `file` is relative to the project folder.
+    fn fetch(&self, file: &str, to: &Path) -> Result<()> {
+        // Old versions of rsync give the path to the shell there as it is, new
+        // ones quote it: only a plain one means the same to both.
+        let is_plain = |c: char| c.is_alphanumeric() || "/._-+".contains(c);
+        if !file.chars().all(is_plain) {
+            bail!("cannot copy `{file}`: use a name without special characters");
+        }
+        let mut rsync = self.rsync();
+        rsync
+            .args(["-rlptz", "--checksum"])
+            .arg(format!("{}:{}/{file}", self.host, self.dir))
+            .arg(to);
+        run_rsync(rsync)
+    }
+}
+
+fn run_rsync(mut rsync: Command) -> Result<()> {
+    // openrsync may talk on stdout, which belongs to the user's program.
+    let done = rsync
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .context("rsync")?;
+    if !done.status.success() {
+        bail!("rsync failed; it must be installed on both machines");
+    }
+    Ok(())
+}
+
+/// Puts what was built into the target folder. Returns the exit code.
+// shortcut: links again when nothing changed; compare the record with the last
+// one if that ever takes long.
+fn finish(server: &Server, target_dir: &Path, local_dir: &Path, made: &[Json]) -> Result<i32> {
+    let capture = local_dir.join("capture");
+    if made.iter().any(|product| product["capture"].is_string()) {
+        server.fetch_capture(&capture)?;
+    }
+    for product in made {
+        let file = product["file"].as_str().context("a file without a name")?;
+        if file.ends_with(".rlib") {
+            continue; // of use only to Cargo
+        }
+        let inside = file.strip_prefix("target/").context("odd file name")?;
+        let out = target_dir.join(inside);
+        fs::create_dir_all(out.parent().context("odd file name")?)?;
+        let linked = match product["capture"].as_str() {
+            Some(id) => capture::replay(&capture, id, &out)?,
+            None => {
+                server.fetch(file, &out)?;
+                Linked::Done
+            }
+        };
+        match linked {
+            Linked::Done => eprintln!("cargo-speedup: built {}", out.display()),
+            Linked::UndefinedSymbols(output) => {
+                eprint!("{output}");
+                return Ok(1);
+            }
+            Linked::Failed { code, output } => {
+                eprint!("{output}");
+                return Ok(code);
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// Makes one word of `arg` for the shell of the build machine.
+fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn take(args: &str, env_host: Option<&str>) -> Result<(Option<Remote>, String)> {
+        let args: Vec<_> = args.split(' ').map(String::from).collect();
+        let (remote, rest) = take_options(&args, env_host.map(String::from))?;
+        Ok((remote, rest.join(" ")))
+    }
+
+    #[test]
+    fn options_are_only_taken_before_the_separator() {
+        let (remote, rest) = take("build --remote a -p x --link=here -- --link", None).unwrap();
+        let remote = remote.unwrap();
+        assert_eq!(remote.host, "a");
+        assert_eq!(remote.link_at, Some(LinkAt::Here));
+        assert!(!remote.run_there);
+        assert_eq!(rest, "build -p x -- --link");
+
+        let after = "run -- --remote a --run-there";
+        let (remote, rest) = take(after, None).unwrap();
+        assert!(remote.is_none());
+        assert_eq!(rest, after);
+    }
+
+    #[test]
+    fn the_variable_is_the_default_host() {
+        let host = |args: &str, env: &str| {
+            let (remote, _) = take(args, Some(env)).unwrap();
+            remote.map(|r| r.host)
+        };
+        assert_eq!(host("build", "a"), Some("a".into()));
+        assert_eq!(host("build --remote b", "a"), Some("b".into()));
+        assert_eq!(host("build --remote=", "a"), None);
+        assert_eq!(host("build", ""), None);
+        for args in [
+            "build --link here",
+            "run --run-there",
+            "build --remote= --link here",
+        ] {
+            assert!(take(args, None).is_err(), "{args}");
+        }
+        assert!(take("build --remote", None).is_err());
+        assert!(take("build --remote a --link nowhere", None).is_err());
+    }
+
+    #[test]
+    fn rejects_a_host_that_ssh_would_read_as_an_option() {
+        for host in ["-oProxyCommand=x", "a b", "a\tb", "a\nb"] {
+            let joined = [format!("--remote={host}")];
+            assert!(take_options(&joined, None).is_err(), "{host:?}");
+            let apart = ["--remote".to_string(), host.to_string()];
+            assert!(take_options(&apart, None).is_err(), "{host:?}");
+            assert!(take_options(&[], Some(host.into())).is_err(), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn quotes_arguments_for_the_remote_shell() {
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(shell_quote("$(x)"), "'$(x)'");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn exclude_patterns_match_only_their_path() {
+        let pattern = |path: &str| String::from_utf8(exclude_pattern(path.as_bytes())).unwrap();
+        assert_eq!(pattern("a b/.env"), "/a b/.env\n");
+        assert_eq!(pattern(r"a\b"), "/a\\b\n");
+        assert_eq!(pattern(r"a\b*?[c]"), "/a\\\\b\\*\\?\\[c]\n");
+        assert_eq!(pattern("a\n[\r"), "/a?\\[?\n");
+    }
+}

@@ -17,9 +17,11 @@ const NO_INSTALL: (&str, &str) = ("RUSTUP_AUTO_INSTALL", "0");
 const MESSAGE_FORMAT: &str = "--message-format=json-render-diagnostics";
 
 /// Reports which Rust the project in `dir` gets here, and what else is there.
-pub fn check(dir: &Path, target: &str) -> Result<()> {
-    enter_source(dir)?;
-    let version = stdout(rustc().arg("-vV"))?;
+/// `cwd` is the folder below the source that the client works in.
+pub fn check(dir: &Path, cwd: &Path, target: &str) -> Result<()> {
+    enter_source(dir, cwd)?;
+    // Without the project's toolchain, the client asks for another one.
+    let version = stdout(rustc().arg("-vV")).unwrap_or_default();
     let field = |name: &str| version.lines().find_map(|l| l.strip_prefix(name));
     let target_libs = stdout(rustc().args(["--print", "target-libdir", "--target", target]));
     let cc = Command::new("cc").arg("--version").output();
@@ -37,7 +39,7 @@ pub fn check(dir: &Path, target: &str) -> Result<()> {
 
 /// Builds the project and reports Cargo's exit code and what was made.
 pub fn build(request: &RemoteBuild) -> Result<()> {
-    let dir = enter_source(&request.dir)?;
+    let dir = enter_source(&request.dir, &request.cwd)?;
     let target_dir = dir.join("target");
     let capture_dir = dir.join("capture");
     let (name, value) = NO_INSTALL;
@@ -69,11 +71,11 @@ pub fn build(request: &RemoteBuild) -> Result<()> {
     Ok(())
 }
 
-/// Goes to the project's source, so that its own toolchain file and Cargo
+/// Goes to `cwd` in the project's source, so that its own toolchain file and Cargo
 /// configuration apply. Returns the project folder.
-fn enter_source(dir: &Path) -> Result<PathBuf> {
+fn enter_source(dir: &Path, cwd: &Path) -> Result<PathBuf> {
     let dir = canonical(dir).with_context(|| dir.display().to_string())?;
-    let source = dir.join("src");
+    let source = dir.join("src").join(cwd);
     std::env::set_current_dir(&source).with_context(|| source.display().to_string())?;
     Ok(dir)
 }
@@ -203,6 +205,7 @@ mod tests {
         let args = |rest: &[&str]| {
             cargo_args(&RemoteBuild {
                 dir: PathBuf::new(),
+                cwd: PathBuf::new(),
                 target: "t".into(),
                 link_at: LinkAt::Here,
                 thaw: false,
