@@ -991,3 +991,41 @@ fn an_empty_list_of_sent_files_starts_over() {
     client.build(&[]);
     assert!(!client.server_source().join("low/src/old.rs").exists());
 }
+
+/// The scenario of the same name in `build.rs`, with the link made here.
+#[test]
+fn a_generic_instance_that_disappears_is_recovered_remotely() {
+    let client = Client::new("instance");
+    let generic = "pub struct G<T>(pub T);\nimpl<T: std::fmt::Debug> G<T> { pub fn show(&self) \
+                   -> String { format!(\"<{:?}>\", self.0) } }\n";
+    let part = |body: &str| format!("{generic}pub fn part() -> String {{ {body} }}\n");
+    client.write("low/src/lib.rs", "pub mod part;\n");
+    client.write("low/src/part.rs", &part("G(1u16).show()"));
+    client.write(
+        "mid/src/lib.rs",
+        "pub fn mid() -> String { low::part::G(3u16).show() }\n",
+    );
+    client.build(&["--link", "here"]);
+
+    client.write("low/src/part.rs", &part("String::new()"));
+    let second = client.build(&["--link", "here"]);
+    assert!(second.log.contains("retrying"), "{}", second.log);
+    assert_eq!(
+        output_of(&client.product("app")),
+        client.output_of_a_local_build()
+    );
+}
+
+#[test]
+fn a_symbol_that_stays_missing_is_reported_after_one_retry() {
+    let client = Client::new("missing-symbol");
+    client.write(
+        "app/src/main.rs",
+        "extern \"C\" { fn nowhere_to_be_found(); }\n\
+         fn main() { unsafe { nowhere_to_be_found() } }\n",
+    );
+    let ran = client.remote(&["build", "--link", "here"]);
+    assert_eq!(ran.code, Some(1), "{}", ran.log);
+    assert_eq!(ran.log.matches("retrying").count(), 1, "{}", ran.log);
+    assert!(ran.log.contains("nowhere_to_be_found"), "{}", ran.log);
+}

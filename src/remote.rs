@@ -122,6 +122,7 @@ pub fn run(remote: &Remote, args: &[String]) -> Result<i32> {
         dir: checkout.dir_on_server(),
         cwd: &checkout.cwd,
         toolchain: None,
+        thaw: false,
     };
     server.send(&checkout, &local_dir.join("exclude"))?;
     let has_same_platform = server.prepare(&rust)?;
@@ -133,13 +134,31 @@ pub fn run(remote: &Remote, args: &[String]) -> Result<i32> {
         None if has_same_platform => LinkAt::There,
         None => LinkAt::Here,
     };
-    let answer = server.build(&rust.host, link_at, args)?;
-    let code = answer["code"].as_i64().context("no exit code")?;
-    if code != 0 {
-        return Ok(i32::try_from(code)?);
+    loop {
+        let answer = server.build(&rust.host, link_at, args)?;
+        let code = answer["code"].as_i64().context("no exit code")?;
+        if code != 0 {
+            return Ok(i32::try_from(code)?);
+        }
+        let made = answer["made"].as_array().context("no list of files")?;
+        match finish(&server, &checkout.target_dir, &local_dir, made)? {
+            Linked::Done => return Ok(0),
+            // As in a local build: the metadata that was kept there may promise
+            // an instance of a generic function that is gone now.
+            Linked::UndefinedSymbols(_) if !server.thaw => {
+                eprintln!("cargo-speedup: a full rebuild is needed after all; retrying");
+                server.thaw = true;
+            }
+            Linked::UndefinedSymbols(output) => {
+                eprint!("{output}");
+                return Ok(1);
+            }
+            Linked::Failed { code, output } => {
+                eprint!("{output}");
+                return Ok(code);
+            }
+        }
     }
-    let made = answer["made"].as_array().context("no list of files")?;
-    finish(&server, &checkout.target_dir, &local_dir, made)
 }
 
 fn refuse_unsupported(remote: &Remote, args: &[String]) -> Result<()> {
@@ -461,6 +480,8 @@ struct Server<'a> {
     cwd: &'a str,
     /// Used instead of the one that the project gets there by itself.
     toolchain: Option<String>,
+    /// Makes the next build there forget the metadata that was kept.
+    thaw: bool,
 }
 
 impl Server<'_> {
@@ -596,8 +617,11 @@ impl Server<'_> {
             target,
             "--link",
             link,
-            "--",
         ];
+        if self.thaw {
+            command.push("--thaw");
+        }
+        command.push("--");
         command.extend(args.iter().map(String::as_str));
         self.speedup(&command, Stdio::null())
     }
@@ -721,10 +745,10 @@ impl Server<'_> {
     }
 }
 
-/// Puts what was built into the target folder. Returns the exit code.
+/// Puts what was built into the target folder. Stops at the first link that fails.
 // shortcut: links again when nothing changed; compare the record with the last
 // one if that ever takes long.
-fn finish(server: &Server, target_dir: &Path, local_dir: &Path, made: &[Json]) -> Result<i32> {
+fn finish(server: &Server, target_dir: &Path, local_dir: &Path, made: &[Json]) -> Result<Linked> {
     let capture = local_dir.join("capture");
     if made.iter().any(|product| product["capture"].is_string()) {
         server.fetch_capture(&capture)?;
@@ -746,17 +770,10 @@ fn finish(server: &Server, target_dir: &Path, local_dir: &Path, made: &[Json]) -
         };
         match linked {
             Linked::Done => eprintln!("cargo-speedup: built {}", out.display()),
-            Linked::UndefinedSymbols(output) => {
-                eprint!("{output}");
-                return Ok(1);
-            }
-            Linked::Failed { code, output } => {
-                eprint!("{output}");
-                return Ok(code);
-            }
+            failed => return Ok(failed),
         }
     }
-    Ok(0)
+    Ok(Linked::Done)
 }
 
 /// Makes one word of `arg` for the shell of the build machine.
