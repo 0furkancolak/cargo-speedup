@@ -259,7 +259,7 @@ fn link_file(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn hash_file(p: &Path) -> Result<String> {
+pub(crate) fn hash_file(p: &Path) -> Result<String> {
     let bytes = fs::read(p).with_context(|| p.display().to_string())?;
     Ok(blake3::hash(&bytes).to_string())
 }
@@ -793,7 +793,7 @@ fn frozen_compile(
 
 /// How linkers complain about a missing symbol. Microsoft's messages are
 /// translated, their numbers are not.
-const UNDEFINED: &[&str] = &[
+pub(crate) const UNDEFINED: &[&str] = &[
     "undefined symbol",
     "undefined reference",
     "Undefined symbols",

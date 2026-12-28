@@ -1,6 +1,7 @@
 mod apply;
 mod build;
 mod candidates;
+mod capture;
 mod cli;
 mod interface;
 mod measure;
@@ -20,14 +21,17 @@ use settings::Setting;
 use std::path::Path;
 
 fn main() {
-    if std::env::var_os(wrapper::LOG).is_some() {
-        let args: Vec<_> = std::env::args_os().skip(1).collect();
-        if args
-            .first()
-            .is_some_and(|a| Path::new(a).file_stem().is_some_and(|n| n == "rustc"))
-        {
-            wrapper::main(args);
-        }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let first = args.first().map(Path::new);
+    let is_rustc = first
+        .and_then(Path::file_stem)
+        .is_some_and(|n| n == "rustc");
+    let is_link = !is_rustc && first.is_some_and(|a| a != Path::new("speedup"));
+    if is_rustc && std::env::var_os(wrapper::LOG).is_some() {
+        wrapper::main(args);
+    }
+    if is_link && std::env::var_os(capture::DIR).is_some() {
+        capture::main(args);
     }
     if let Err(e) = run() {
         eprintln!("error: {e:#}");

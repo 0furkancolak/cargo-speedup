@@ -1,0 +1,376 @@
+//! Records a link step on one machine and repeats it on another.
+
+use crate::wrapper::{UNDEFINED, hash_file};
+use anyhow::{Context, Result};
+use serde_json::{Value as Json, json};
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::process::Command;
+
+/// Set on the server; names the folder that links are recorded in.
+pub const DIR: &str = "CARGO_SPEEDUP_CAPTURE";
+/// If set, only links with their output below this folder are recorded.
+pub const ONLY: &str = "CARGO_SPEEDUP_CAPTURE_ONLY";
+/// A recorded link leaves this and its id in place of the output file.
+pub const MARKER: &str = "cargo-speedup-capture:";
+
+// Read only by a later caller and by the Unix test.
+#[cfg_attr(not(all(test, unix)), expect(dead_code))]
+pub enum Linked {
+    Done,
+    UndefinedSymbols(String),
+    Failed { code: i32, output: String },
+}
+
+/// Runs in place of the linker.
+pub fn main(args: Vec<OsString>) -> ! {
+    let code = run(&args).unwrap_or_else(|e| {
+        eprintln!("error: cargo-speedup: {e:#}");
+        1
+    });
+    std::process::exit(code)
+}
+
+fn run(args: &[OsString]) -> Result<i32> {
+    let dir = std::env::var_os(DIR).context("no capture folder")?;
+    let text: Vec<String> = args
+        .iter()
+        .map(|a| a.to_str().map(str::to_string))
+        .collect::<Option<_>>()
+        .context("a linker argument is not UTF-8")?;
+    let only = std::env::var_os(ONLY);
+    let wanted = output_of(&expand(&text)?).is_some_and(|out| {
+        only.as_ref()
+            .is_none_or(|folder| Path::new(out).starts_with(folder))
+    });
+    if wanted {
+        record(&text, Path::new(&dir))?;
+        return Ok(0);
+    }
+    // Build scripts and proc macros run on this machine, so link them for real.
+    let status = Command::new("cc").args(args).status().context("cc")?;
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Replaces each `@file` argument with the arguments listed in the file.
+fn expand(args: &[String]) -> Result<Vec<String>> {
+    let mut all = Vec::new();
+    for arg in args {
+        // Like `cc`: without such a file, the argument means itself.
+        match arg.strip_prefix('@').filter(|f| Path::new(f).is_file()) {
+            Some(file) => {
+                let listed = fs::read_to_string(file).with_context(|| file.to_string())?;
+                all.extend(listed.lines().map(unescape));
+            }
+            None => all.push(arg.clone()),
+        }
+    }
+    Ok(all)
+}
+
+/// A backslash in a response file stands for the character after it.
+fn unescape(line: &str) -> String {
+    let mut chars = line.chars();
+    let mut plain = String::new();
+    while let Some(c) = chars.next() {
+        plain.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    plain
+}
+
+fn output_of(args: &[String]) -> Option<&str> {
+    let flag = args.iter().position(|a| a == "-o")?;
+    args.get(flag + 1).map(String::as_str)
+}
+
+/// Splits off what stands before a path in `-Wl,/path` and `-Wl,--flag=/path`.
+fn split_prefix(arg: &str) -> (&str, &str) {
+    let Some(rest) = arg.strip_prefix("-Wl,") else {
+        return ("", arg);
+    };
+    let flag = match rest.split_once('=') {
+        Some((flag, _)) if rest.starts_with('-') => flag.len() + "=".len(),
+        _ => 0,
+    };
+    arg.split_at("-Wl,".len() + flag)
+}
+
+pub fn record(args: &[String], dir: &Path) -> Result<()> {
+    let args = expand(args)?;
+    let out = Path::new(output_of(&args).context("the linker got no -o")?);
+    let id = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("odd output name")?;
+    let mut entries = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "-o" {
+            rest.next();
+            entries.extend([json!({"arg": arg}), json!({"output": true})]);
+        } else if arg == "-L" {
+            // Search folders of this machine mean nothing on the other one.
+            rest.next();
+        } else if !arg.starts_with("-L") {
+            let (prefix, path) = split_prefix(arg);
+            let path = Path::new(path);
+            entries.push(if path.is_absolute() && path.is_file() {
+                json!({"input": store(path, &dir.join("in"))?, "prefix": prefix})
+            } else {
+                json!({"arg": arg})
+            });
+        }
+    }
+    let links = dir.join("links");
+    fs::create_dir_all(&links)?;
+    let part = links.join(format!("{id}.part"));
+    fs::write(&part, Json::from(entries).to_string())?;
+    fs::rename(part, links.join(format!("{id}.json")))?;
+    fs::write(out, format!("{MARKER}{id}")).with_context(|| out.display().to_string())
+}
+
+/// Copies an input under a name that changes with its content.
+fn store(file: &Path, inputs: &Path) -> Result<String> {
+    let hash = hash_file(file)?;
+    let name = file.file_name().context("an input without a name")?;
+    let name = format!(
+        "{}-{}",
+        &hash[..16],
+        name.to_str().context("odd input name")?
+    );
+    let stored = inputs.join(&name);
+    if !stored.is_file() {
+        fs::create_dir_all(inputs)?;
+        // Links run in parallel: nobody may see a half-written input.
+        let part = inputs.join(format!("{name}.{}", std::process::id()));
+        fs::copy(file, &part).with_context(|| file.display().to_string())?;
+        fs::rename(part, stored)?;
+    }
+    Ok(name)
+}
+
+/// The id of the recorded link that `file` stands for, if it is one.
+#[cfg_attr(not(test), expect(dead_code))]
+pub fn captured_id(file: &Path) -> Result<Option<String>> {
+    // The file may be a large binary; a marker is shorter than this.
+    let mut start = Vec::new();
+    fs::File::open(file)
+        .and_then(|f| f.take(1024).read_to_end(&mut start))
+        .with_context(|| file.display().to_string())?;
+    let id = start.strip_prefix(MARKER.as_bytes());
+    Ok(id.map(|id| String::from_utf8_lossy(id).into_owned()))
+}
+
+/// Links what was recorded in `dir` under `id`, with this machine's `cc`.
+// Its only test needs a Unix compiler.
+#[cfg_attr(not(all(test, unix)), expect(dead_code))]
+pub fn replay(dir: &Path, id: &str, out: &Path) -> Result<Linked> {
+    let mut part = out.as_os_str().to_owned();
+    part.push(".linking");
+    // shortcut: the arguments go on the command line; use a response file if
+    // a link ever outgrows the system's limit.
+    let mut cc = Command::new("cc");
+    for entry in read_record(&dir.join("links").join(format!("{id}.json")))? {
+        if let Some(arg) = entry["arg"].as_str() {
+            cc.arg(arg);
+        } else if let Some(input) = entry["input"].as_str() {
+            let mut arg = OsString::from(entry["prefix"].as_str().unwrap_or(""));
+            arg.push(dir.join("in").join(input));
+            cc.arg(arg);
+        } else {
+            cc.arg(&part);
+        }
+    }
+    let done = cc.output().context("cc")?;
+    let mut output = String::from_utf8_lossy(&done.stdout).into_owned();
+    output.push_str(&String::from_utf8_lossy(&done.stderr));
+    if done.status.success() {
+        eprint!("{output}");
+        // A new file, as macOS kills a program that is overwritten in place.
+        fs::rename(&part, out).with_context(|| out.display().to_string())?;
+        return Ok(Linked::Done);
+    }
+    let _ = fs::remove_file(&part);
+    if UNDEFINED.iter().any(|u| output.contains(u)) {
+        return Ok(Linked::UndefinedSymbols(output));
+    }
+    let code = done.status.code().unwrap_or(1);
+    Ok(Linked::Failed { code, output })
+}
+
+fn read_record(file: &Path) -> Result<Vec<Json>> {
+    let bytes = fs::read(file).with_context(|| file.display().to_string())?;
+    serde_json::from_slice(&bytes).with_context(|| file.display().to_string())
+}
+
+/// Deletes the inputs that no record names any more.
+#[cfg_attr(not(test), expect(dead_code))]
+pub fn remove_unused_inputs(dir: &Path) -> Result<()> {
+    if !dir.join("in").is_dir() {
+        return Ok(()); // no link was recorded yet
+    }
+    let mut used = BTreeSet::new();
+    for file in fs::read_dir(dir.join("links"))? {
+        let file = file?.path();
+        if file.extension().is_some_and(|e| e == "json") {
+            let entries = read_record(&file)?;
+            used.extend(
+                entries
+                    .iter()
+                    .filter_map(|e| e["input"].as_str().map(OsString::from)),
+            );
+        }
+    }
+    for input in fs::read_dir(dir.join("in"))? {
+        let input = input?;
+        if !used.contains(&input.file_name()) {
+            fs::remove_file(input.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("speedup-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn text(path: &Path) -> String {
+        path.display().to_string()
+    }
+
+    /// As rustc writes arguments into a response file.
+    fn escaped(arg: &str) -> String {
+        arg.replace('\\', "\\\\").replace(' ', "\\ ")
+    }
+
+    fn entries(dir: &Path, id: &str) -> Vec<Json> {
+        let record = fs::read(dir.join("links").join(format!("{id}.json"))).unwrap();
+        serde_json::from_slice(&record).unwrap()
+    }
+
+    fn inputs(dir: &Path) -> Vec<String> {
+        let files = fs::read_dir(dir.join("in")).unwrap();
+        let mut names: Vec<_> = files
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn response_files_and_prefixed_paths_are_recorded() {
+        let dir = scratch("response");
+        let (object, list) = (dir.join("a b.o"), dir.join("list"));
+        fs::write(&object, "object").unwrap();
+        fs::write(&list, "symbols").unwrap();
+        let lines = [
+            "-o".to_string(),
+            text(&dir.join("app-0123")),
+            text(&object),
+            "-Wl,-exported_symbols_list".to_string(),
+            format!("-Wl,{}", text(&list)),
+            "-L".to_string(),
+            text(&dir),
+            format!("-L{}", text(&dir)),
+        ];
+        let response = dir.join("args");
+        fs::write(&response, lines.map(|l| escaped(&l)).join("\n")).unwrap();
+        let capture = dir.join("capture");
+
+        record(&[format!("@{}", text(&response))], &capture).unwrap();
+
+        let names = inputs(&capture);
+        assert_eq!(names.len(), 2);
+        let stored = |end: &str| names.iter().find(|n| n.ends_with(end)).unwrap();
+        assert_eq!(
+            entries(&capture, "app-0123"),
+            [
+                json!({"arg": "-o"}),
+                json!({"output": true}),
+                json!({"input": stored("-a b.o"), "prefix": ""}),
+                json!({"arg": "-Wl,-exported_symbols_list"}),
+                json!({"input": stored("-list"), "prefix": "-Wl,"}),
+            ]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn same_name_with_new_content_gets_a_new_input() {
+        let dir = scratch("content");
+        let object = dir.join("a.o");
+        let capture = dir.join("capture");
+        let args = ["-o".into(), text(&dir.join("app")), text(&object)];
+        let recorded = |content: &str| {
+            fs::write(&object, content).unwrap();
+            record(&args, &capture).unwrap();
+            entries(&capture, "app")[2]["input"].clone()
+        };
+
+        let old = recorded("aaaa");
+        let new = recorded("bbbb");
+
+        assert_ne!(old, new);
+        assert_eq!(inputs(&capture).len(), 2);
+        remove_unused_inputs(&capture).unwrap();
+        assert_eq!(inputs(&capture), [new.as_str().unwrap()]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn marker_names_the_link() {
+        let dir = scratch("marker");
+        let (out, other) = (dir.join("app-4567"), dir.join("other"));
+        fs::write(&other, "ordinary").unwrap();
+
+        record(&["-o".into(), text(&out)], &dir.join("capture")).unwrap();
+
+        assert_eq!(captured_id(&out).unwrap().as_deref(), Some("app-4567"));
+        assert_eq!(captured_id(&other).unwrap(), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_recorded_means_nothing_to_remove() {
+        let dir = scratch("empty");
+        remove_unused_inputs(&dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_links_with_the_local_compiler() {
+        let dir = scratch("replay");
+        let (source, out) = (dir.join("main.c"), dir.join("app"));
+        let capture = dir.join("capture");
+        let linked = |code: &str| {
+            fs::write(&source, code).unwrap();
+            record(&["-o".into(), text(&out), text(&source)], &capture).unwrap();
+            replay(&capture, "app", &out).unwrap()
+        };
+
+        assert!(matches!(
+            linked("int main(void) { return 0; }"),
+            Linked::Done
+        ));
+        assert!(Command::new(&out).status().unwrap().success());
+        let missing = linked("int gone(void); int main(void) { return gone(); }");
+        assert!(matches!(missing, Linked::UndefinedSymbols(o) if o.contains("gone")));
+        let broken = linked("not C");
+        assert!(
+            matches!(broken, Linked::Failed { code, output } if code != 0 && !output.is_empty())
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
