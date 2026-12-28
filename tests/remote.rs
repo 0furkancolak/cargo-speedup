@@ -759,6 +759,9 @@ fn unsupported_requests_do_not_reach_the_server() {
         &["test", "--doc"][..],
         &["run", "-qr"],
         &["build", "--run-there"],
+        &["check", "--run-there"],
+        &["run", "--run-there", "--link", "there"],
+        &["run", "--run-there", "--release"],
         &["build", "--release"],
         &["build", "--profile=release"],
         &["check", "--target", "x"],
@@ -768,6 +771,87 @@ fn unsupported_requests_do_not_reach_the_server() {
         assert!(ran.log.contains("not supported"), "{args:?}: {}", ran.log);
     }
     assert_eq!(client.commands(), "");
+}
+
+const PRINTS_ITS_HOME_AND_INPUT: &str = r#"fn main() {
+    println!("home {}", std::env::var("HOME").unwrap());
+    for arg in std::env::args().skip(1) {
+        println!("arg [{arg}]");
+    }
+    let input = std::io::read_to_string(std::io::stdin()).unwrap();
+    println!("input [{input}]");
+    std::process::exit(7);
+}
+#[test]
+fn prints_its_home() {
+    println!("test home {}", std::env::var("HOME").unwrap());
+}
+"#;
+
+#[test]
+fn run_there_runs_on_the_server() {
+    let client = Client::new("run-there");
+    client.write("app/src/main.rs", PRINTS_ITS_HOME_AND_INPUT);
+    fs::write(client.dir.join("input"), "typed").unwrap();
+    let args = [
+        "--run-there",
+        "-p",
+        "app",
+        "--",
+        "a b",
+        "it's",
+        "$(exit 9)",
+        "",
+    ];
+    let ran = ran(client
+        .speedup()
+        .args(["run", "--remote", HOST])
+        .args(args)
+        .stdin(fs::File::open(client.dir.join("input")).unwrap()));
+    assert_eq!(ran.code, Some(7), "{}", ran.log);
+    let home = client.server_home();
+    assert_eq!(
+        ran.stdout,
+        format!(
+            "home {}\narg [a b]\narg [it's]\narg [$(exit 9)]\narg []\ninput [typed]\n",
+            home.display()
+        )
+    );
+    assert!(!client.root().join("target").join(&client.target).exists());
+    assert!(!client.root().join("target/debug").exists());
+    // Cargo's output stays out of the source there, and apart from cross builds.
+    let source = client.server_source();
+    assert!(!source.join("target").exists());
+    assert!(
+        source
+            .with_file_name("target-there")
+            .join("debug/app")
+            .is_file()
+    );
+    assert!(!source.with_file_name("target").exists());
+}
+
+#[test]
+fn test_with_run_there_runs_all_tests_on_the_server() {
+    let client = Client::new("test-there");
+    client.write("app/src/main.rs", PRINTS_ITS_HOME_AND_INPUT);
+    client.write(
+        "low/src/lib.rs",
+        "/// ```\n/// assert_eq!(low::low(), 7);\n/// ```\npub fn low() -> u32 { 7 }\n",
+    );
+    let tested = client.remote(&["test", "--run-there", "--", "--nocapture"]);
+    assert_eq!(tested.code, Some(0), "{}", tested.log);
+    let home = format!("test home {}", client.server_home().display());
+    assert!(tested.stdout.contains(&home), "{}", tested.stdout);
+    assert!(tested.log.contains("Doc-tests low"), "{}", tested.log);
+    assert!(!tested.log.contains("doc tests"), "{}", tested.log);
+
+    client.write(
+        "low/src/lib.rs",
+        "pub fn low() -> u32 { 8 }\n#[test] fn fails() { panic!() }\n",
+    );
+    let failed = client.remote(&["test", "--run-there", "-p", "low"]);
+    assert_eq!(failed.code, Some(101), "{}", failed.log);
 }
 
 #[test]

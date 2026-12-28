@@ -13,6 +13,7 @@ Another machine can compile; this one links, and runs programs and tests:
                                  [default: $CARGO_SPEEDUP_REMOTE]
       --link <here|there>        Where to link [default: there if both machines
                                  have the same platform, else here]
+      --run-there                With `run` and `test`: run on the build machine
 
 Usage: cargo speedup [OPTIONS] [-- <CARGO ARGS>]
        cargo speedup apply        Write the last result to your project

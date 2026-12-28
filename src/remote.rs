@@ -9,7 +9,7 @@ use serde_json::Value as Json;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -303,11 +303,15 @@ pub fn run(remote: &Remote, args: &[String]) -> Result<i32> {
     let mut line = CommandLine::parse(args)?;
     refuse_unsupported(remote, &line)?;
     let checkout = Checkout::find()?;
-    if line.command == "run" {
+    // There, Cargo picks the program itself.
+    if line.command == "run" && !remote.run_there {
         line.choose_program(&checkout.metadata)?;
     }
     let rust = Rust::find()?;
     warn_about_unsent_settings(&checkout);
+    if remote.run_there {
+        return run_there(remote, &checkout, &rust, args);
+    }
     // This gives the locks back: a program may run for hours, and the next
     // build must not wait for it.
     let products = match build(remote, &checkout, &rust, &line)? {
@@ -334,7 +338,15 @@ enum Built {
     Failed(i32),
 }
 
-fn build(remote: &Remote, checkout: &Checkout, rust: &Rust, line: &CommandLine) -> Result<Built> {
+/// The project on the build machine with its source sent, and the locks that
+/// keep other builds from changing it.
+struct Sent<'a> {
+    server: Server<'a>,
+    local_dir: PathBuf,
+    _locks: [File; 2],
+}
+
+fn send_source<'a>(remote: &'a Remote, checkout: &'a Checkout) -> Result<Sent<'a>> {
     let local_dir = checkout.target_dir.join("cargo-speedup-remote");
     create_target_dir(&checkout.target_dir)?;
     fs::create_dir_all(&local_dir)?;
@@ -342,17 +354,40 @@ fn build(remote: &Remote, checkout: &Checkout, rust: &Rust, line: &CommandLine) 
     // The first is for the folder on the server, which workspaces of one
     // checkout share. The second is for the target folder, which checkouts may
     // share. Always in this order, or two builds could wait for each other.
-    let _checkout_lock = lock(&checkout.state_dir.join("lock"))?;
-    let _target_lock = lock(&local_dir.join("lock"))?;
+    let checkout_lock = lock(&checkout.state_dir.join("lock"))?;
+    let target_lock = lock(&local_dir.join("lock"))?;
 
-    let mut server = Server {
+    let server = Server {
         host: &remote.host,
         dir: checkout.dir_on_server(),
         cwd: &checkout.cwd,
         toolchain: None,
         thaw: false,
     };
-    server.send(checkout, &local_dir.join("exclude"))?;
+    server.send(checkout)?;
+    Ok(Sent {
+        server,
+        local_dir,
+        _locks: [checkout_lock, target_lock],
+    })
+}
+
+/// Lets Cargo on the build machine do the whole command, running included.
+/// Holds the locks until it ends, as Cargo builds and runs in one step.
+fn run_there(remote: &Remote, checkout: &Checkout, rust: &Rust, args: &[String]) -> Result<i32> {
+    let mut sent = send_source(remote, checkout)?;
+    // Nothing is built for this platform, so its standard library is not needed.
+    let found = sent.server.find_rust(rust, None)?;
+    sent.server.require_c_compiler(&found)?;
+    sent.server.run_cargo(args)
+}
+
+fn build(remote: &Remote, checkout: &Checkout, rust: &Rust, line: &CommandLine) -> Result<Built> {
+    let Sent {
+        mut server,
+        local_dir,
+        _locks,
+    } = send_source(remote, checkout)?;
     let has_same_platform = server.prepare(rust)?;
     let link_at = match remote.link_at {
         Some(LinkAt::There) if !has_same_platform => {
@@ -487,9 +522,14 @@ fn refuse_unsupported(remote: &Remote, line: &CommandLine) -> Result<()> {
         bail!("remote builds are not supported on Windows");
     }
     if remote.run_there {
-        bail!("--run-there is not supported yet");
-    }
-    if line.command == "test" && line.has("--doc") {
+        let command = &line.command;
+        if command != "run" && command != "test" {
+            bail!("--run-there is not supported with `{command}`: it is for `run` and `test`");
+        }
+        if remote.link_at.is_some() {
+            bail!("--link is not supported with --run-there, which links on the build machine");
+        }
+    } else if line.command == "test" && line.has("--doc") {
         bail!("doc tests are not supported in a remote build; use `--remote=` to run them here");
     }
     if let Some(name) = UNSUPPORTED.iter().find(|name| line.has(name)) {
@@ -760,7 +800,7 @@ fn create_target_dir(dir: &Path) -> Result<()> {
 fn lock(file: &Path) -> Result<File> {
     let lock = File::create(file).with_context(|| file.display().to_string())?;
     if lock.try_lock().is_err() {
-        eprintln!("cargo-speedup: waiting for another remote build");
+        eprintln!("cargo-speedup: waiting for another remote build or --run-there to end");
         lock.lock().with_context(|| file.display().to_string())?;
     }
     Ok(lock)
@@ -821,7 +861,7 @@ struct Server<'a> {
 
 impl Server<'_> {
     /// Makes the source there the same as here.
-    fn send(&self, checkout: &Checkout, exclude_list: &Path) -> Result<()> {
+    fn send(&self, checkout: &Checkout) -> Result<()> {
         let source = format!("{}/src", self.dir);
         let make = format!("mkdir -p {}", shell_quote(&source));
         let made = self.ssh(&make, Stdio::null())?;
@@ -844,7 +884,9 @@ impl Server<'_> {
         // Not on disk here any more, or ignored by Git since then.
         self.forget(&(&before - &now), &complete.with_extension("gone"))?;
 
-        fs::write(exclude_list, excluded.patterns())?;
+        // Not below the target folder, where a build that runs there makes nothing.
+        let exclude_list = checkout.state_dir.join("exclude");
+        fs::write(&exclude_list, excluded.patterns())?;
         let mut from = checkout.root.clone().into_os_string();
         from.push("/");
         let mut rsync = self.rsync();
@@ -855,7 +897,7 @@ impl Server<'_> {
         rsync
             .args(["-rlpz", "--checksum", "--force"])
             .args(["--exclude", "/.git", "--exclude-from"])
-            .arg(exclude_list)
+            .arg(&exclude_list)
             .arg(from)
             .arg(format!("{}:{source}/", self.host));
         if is_first {
@@ -864,6 +906,7 @@ impl Server<'_> {
             rsync.arg("--delete");
         }
         self.run_rsync(rsync)?;
+        fs::remove_file(exclude_list)?;
         write_names(&complete, &now)?;
         Ok(fs::remove_file(pending)?)
     }
@@ -879,32 +922,51 @@ impl Server<'_> {
         Ok(fs::remove_file(list)?)
     }
 
-    /// Finds a Rust there that is the same as ours, and says if the machine
-    /// has our platform too.
-    fn prepare(&mut self, rust: &Rust) -> Result<bool> {
-        let host = self.host;
-        let (release, target) = (&rust.release, &rust.host);
-        let mut found = self.check(target)?;
+    /// Finds a Rust there that is the same as ours, and returns what
+    /// `remote-check` says about it. `extra_target` is what an installed one
+    /// needs besides its own platform.
+    fn find_rust(&mut self, rust: &Rust, extra_target: Option<&str>) -> Result<Json> {
+        let release = &rust.release;
+        let mut found = self.check(&rust.host)?;
         if !rust.is_same_as(&found) {
             self.toolchain = Some(release.clone());
-            found = self.check(target)?;
+            found = self.check(&rust.host)?;
         }
-        let install =
-            format!("ssh {host} rustup toolchain install {release} --profile minimal -t {target}");
         if !rust.is_same_as(&found) {
-            bail!("{host} does not have the same Rust, {release}. To install it:\n  {install}");
+            let host = self.host;
+            let add = extra_target.map_or(String::new(), |target| format!(" -t {target}"));
+            bail!(
+                "{host} does not have the same Rust, {release}. To install it:\n  \
+                 ssh {host} rustup toolchain install {release} --profile minimal{add}"
+            );
         }
+        Ok(found)
+    }
+
+    /// Makes sure that the machine can build for our platform, and says if it
+    /// has that platform too.
+    fn prepare(&mut self, rust: &Rust) -> Result<bool> {
+        let (host, release, target) = (self.host, &rust.release, &rust.host);
+        let found = self.find_rust(rust, Some(target))?;
         if found["has_target"] != true {
             let add = format!(
                 "cd {} && rustup target add {target}",
                 shell_quote(&format!("{}/src/{}", self.dir, self.cwd))
             );
             let fix = match self.toolchain {
-                Some(_) => install,
+                Some(_) => format!(
+                    "ssh {host} rustup toolchain install {release} --profile minimal -t {target}"
+                ),
                 None => format!("ssh {host} {}", shell_quote(&add)),
             };
             bail!("{host} cannot build for {target} yet. To install what is missing:\n  {fix}");
         }
+        self.require_c_compiler(&found)?;
+        Ok(found["host"] == target.as_str())
+    }
+
+    fn require_c_compiler(&self, found: &Json) -> Result<()> {
+        let host = self.host;
         if found["has_cc"] != true {
             bail!(
                 "{host} has no C compiler: build scripts and proc macros need `cc` there. \
@@ -912,7 +974,7 @@ impl Server<'_> {
                  ssh -t {host} sudo apt install build-essential"
             );
         }
-        Ok(found["host"] == target.as_str())
+        Ok(())
     }
 
     fn check(&self, target: &str) -> Result<Json> {
@@ -973,12 +1035,7 @@ impl Server<'_> {
 
     /// Runs `cargo-speedup` there and reads the last line that it prints.
     fn speedup(&self, args: &[&str], stdin: Stdio) -> Result<Json> {
-        // `env`, as not every login shell knows `NAME=value command`.
-        let mut command = r#"env PATH="$HOME/.cargo/bin:$PATH" RUSTUP_AUTO_INSTALL=0"#.to_string();
-        if let Some(toolchain) = &self.toolchain {
-            command += &format!(" RUSTUP_TOOLCHAIN={}", shell_quote(toolchain));
-        }
-        command += " cargo-speedup";
+        let mut command = format!("{} cargo-speedup", self.env());
         for arg in args {
             command += &format!(" {}", shell_quote(arg));
         }
@@ -1001,6 +1058,52 @@ impl Server<'_> {
         serde_json::from_str(answer).with_context(|| format!("odd answer from {host}: {answer}"))
     }
 
+    /// The start of a command there that needs Rust.
+    fn env(&self) -> String {
+        // `env`, as not every login shell knows `NAME=value command`.
+        let mut env = r#"env PATH="$HOME/.cargo/bin:$PATH" RUSTUP_AUTO_INSTALL=0"#.to_string();
+        if let Some(toolchain) = &self.toolchain {
+            env += &format!(" RUSTUP_TOOLCHAIN={}", shell_quote(toolchain));
+        }
+        env
+    }
+
+    /// Runs `cargo speedup` with these arguments there, for the user: input and
+    /// output are ours. Returns its exit code.
+    fn run_cargo(&self, args: &[String]) -> Result<i32> {
+        let source = shell_quote(&format!("{}/src/{}", self.dir, self.cwd));
+        // Outside the source, and apart from the builds for other machines.
+        // Absolute, as Cargo would read it from the folder it runs in.
+        let target_dir = shell_quote(&format!("{}/target-there", self.dir));
+        let target_dir = format!(r#""$HOME"/{target_dir}"#);
+        // The empty host keeps the command from being sent on again.
+        let mut command = format!(
+            "cd {source} && exec {} {HOST}= CARGO_TARGET_DIR={target_dir} \
+             CARGO_BUILD_BUILD_DIR={target_dir} cargo-speedup speedup",
+            self.env()
+        );
+        for arg in args {
+            command += &format!(" {}", shell_quote(arg));
+        }
+        let mut ssh = Command::new("ssh");
+        ssh.args(SSH_OPTIONS);
+        if std::io::stdin().is_terminal() {
+            // A terminal there, so that Ctrl-C and prompts work. The log level
+            // hides the note that ssh prints when it closes.
+            ssh.args(["-t", "-o", "LogLevel=ERROR"]);
+        }
+        let status = ssh.args([self.host, &command]).status().context("ssh")?;
+        let code = status.code();
+        if code == Some(SSH_FAILED) {
+            return Err(self.cannot_reach());
+        }
+        Ok(code.unwrap_or(1))
+    }
+
+    fn cannot_reach(&self) -> anyhow::Error {
+        anyhow!("the SSH connection to {} failed", self.host)
+    }
+
     /// Runs a command there. Quote what comes from the user with `shell_quote`.
     fn ssh(&self, command: &str, stdin: Stdio) -> Result<Output> {
         let done = Command::new("ssh")
@@ -1011,7 +1114,7 @@ impl Server<'_> {
             .output()
             .context("ssh")?;
         if done.status.code() == Some(SSH_FAILED) {
-            bail!("the SSH connection to {} failed", self.host);
+            return Err(self.cannot_reach());
         }
         Ok(done)
     }
