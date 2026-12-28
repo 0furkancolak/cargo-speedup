@@ -87,6 +87,8 @@ struct Unit {
     /// Compiled to an rlib or metadata only: no code from dependencies inside.
     is_lib: bool,
     can_freeze: bool,
+    /// The code is built to run on Linux, wherever it is built.
+    for_linux: bool,
     links: bool,
     /// Built as a shared library.
     shared: bool,
@@ -113,6 +115,7 @@ impl Unit {
         let (mut types, mut emit, mut externs) = (vec![], vec![], vec![]);
         let mut can_freeze = true;
         let mut test = false;
+        let (mut target_triple, mut split_debuginfo) = (None, false);
         let mut it = args.iter().skip(1).copied();
         while let Some(arg) = it.next() {
             let (flag, mut value) = match arg.split_once('=') {
@@ -126,6 +129,7 @@ impl Unit {
                 "--crate-type" => types.extend(value()?.split(',')),
                 "--emit" => emit.extend(value()?.split(',')),
                 "--out-dir" => out_dir = value(),
+                "--target" => target_triple = value(),
                 "--test" => test = true,
                 "--extern" => {
                     if let Some((_, path)) = value()?.split_once('=') {
@@ -137,11 +141,7 @@ impl Unit {
                     // Optimized crates share the bodies of small functions.
                     Some(("opt-level", v)) => can_freeze &= v == "0",
                     Some(("lto" | "linker-plugin-lto", _)) => can_freeze = false,
-                    // On Linux, objects would point at debuginfo in a temporary
-                    // place. Elsewhere it stays inside the .rlib.
-                    Some(("split-debuginfo", v)) => {
-                        can_freeze &= v == "off" || !cfg!(target_os = "linux");
-                    }
+                    Some(("split-debuginfo", v)) => split_debuginfo = v != "off",
                     _ => {}
                 },
                 "-O" => can_freeze = false,
@@ -150,6 +150,11 @@ impl Unit {
                 _ => {}
             }
         }
+        // Without --target, rustc builds for the machine it runs on.
+        let for_linux = target_triple.map_or(cfg!(target_os = "linux"), |t| t.contains("linux"));
+        // On Linux, objects would point at debuginfo in a temporary place.
+        // Elsewhere it stays inside the .rlib.
+        can_freeze &= !(for_linux && split_debuginfo);
         let name = name?;
         let out_dir = std::path::absolute(out_dir?).ok()?;
         if !emit.contains(&"metadata") && !emit.contains(&"link") {
@@ -168,6 +173,7 @@ impl Unit {
             args: args.iter().map(|a| a.to_string()).collect(),
             is_lib,
             can_freeze,
+            for_linux,
             links: emit.contains(&"link"),
             shared: !test
                 && types
@@ -798,7 +804,7 @@ const UNDEFINED: &[&str] = &[
 /// Binaries, tests, proc macros: always compiled and linked for real.
 fn link(args: &[OsString], unit: &Unit) -> Result<i32> {
     let mut args = args.to_vec();
-    if cfg!(target_os = "linux") && unit.shared && !frozen_states(unit).is_empty() {
+    if unit.for_linux && unit.shared && !frozen_states(unit).is_empty() {
         // On Linux, shared libraries may have undefined symbols unless told
         // otherwise, and would then fail only when loaded.
         args.push("-Clink-arg=-Wl,-z,defs".into());
@@ -865,6 +871,18 @@ mod tests {
         assert!(can_freeze("-C opt-level=0 -C debuginfo=2"));
         let unpacked = can_freeze("-C split-debuginfo=unpacked");
         assert_eq!(unpacked, !cfg!(target_os = "linux"));
+        assert!(can_freeze(
+            "--target aarch64-apple-darwin -C split-debuginfo=unpacked"
+        ));
+        assert!(can_freeze(
+            "-C split-debuginfo=unpacked --target aarch64-apple-darwin"
+        ));
+        assert!(!can_freeze(
+            "--target x86_64-unknown-linux-gnu -C split-debuginfo=unpacked"
+        ));
+        assert!(!can_freeze(
+            "--target=x86_64-unknown-linux-gnu -C split-debuginfo=unpacked"
+        ));
         for flags in [
             "-C opt-level=1",
             "-Copt-level=s",
