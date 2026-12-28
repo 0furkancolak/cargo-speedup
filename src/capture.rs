@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Set on the server; names the folder that links are recorded in.
@@ -105,6 +105,7 @@ pub fn record(args: &[String], dir: &Path) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .context("odd output name")?;
+    let folders = search_folders(&args);
     let mut entries = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -114,6 +115,8 @@ pub fn record(args: &[String], dir: &Path) -> Result<()> {
         } else if arg == "-L" {
             // Search folders of this machine mean nothing on the other one.
             rest.next();
+        } else if let Some(archive) = static_library(arg, &folders) {
+            entries.push(json!({"input": store(&archive, &dir.join("in"))?, "prefix": ""}));
         } else if !arg.starts_with("-L") {
             let (prefix, path) = split_prefix(arg);
             let path = Path::new(path);
@@ -130,6 +133,27 @@ pub fn record(args: &[String], dir: &Path) -> Result<()> {
     fs::write(&part, Json::from(entries).to_string())?;
     fs::rename(part, links.join(format!("{id}.json")))?;
     fs::write(out, format!("{MARKER}{id}")).with_context(|| out.display().to_string())
+}
+
+/// The folders that `-L <path>` and `-L<path>` name.
+fn search_folders(args: &[String]) -> Vec<&Path> {
+    let mut folders = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let folder = match arg.strip_prefix("-L") {
+            Some("") => rest.next().map(String::as_str),
+            joined => joined,
+        };
+        folders.extend(folder.map(Path::new));
+    }
+    folders
+}
+
+/// The archive that `-l<name>` means, if one of the folders has it.
+fn static_library(arg: &str, folders: &[&Path]) -> Option<PathBuf> {
+    let name = arg.strip_prefix("-l")?;
+    let file = format!("lib{name}.a");
+    folders.iter().map(|f| f.join(&file)).find(|a| a.is_file())
 }
 
 /// Copies an input under a name that changes with its content.
@@ -236,7 +260,6 @@ pub fn remove_unused_inputs(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("speedup-{name}-{}", std::process::id()));
@@ -301,6 +324,39 @@ mod tests {
                 json!({"input": stored("-a b.o"), "prefix": ""}),
                 json!({"arg": "-Wl,-exported_symbols_list"}),
                 json!({"input": stored("-list"), "prefix": "-Wl,"}),
+            ]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn static_libraries_found_by_folder_become_inputs() {
+        let dir = scratch("static");
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(second.join("libz1.a"), "archive").unwrap();
+        let capture = dir.join("capture");
+        let args = [
+            "-o".into(),
+            text(&dir.join("app")),
+            "-lz1".into(),
+            "-lSystem".into(),
+            "-L".into(),
+            text(&first),
+            format!("-L{}", text(&second)),
+        ];
+
+        record(&args, &capture).unwrap();
+
+        let names = inputs(&capture);
+        assert_eq!(names.len(), 1);
+        assert!(names[0].ends_with("-libz1.a"));
+        assert_eq!(
+            entries(&capture, "app")[2..],
+            [
+                json!({"input": names[0], "prefix": ""}),
+                json!({"arg": "-lSystem"}),
             ]
         );
         fs::remove_dir_all(dir).unwrap();
