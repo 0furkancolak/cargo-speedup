@@ -4,7 +4,7 @@
 use crate::capture::{self, Linked};
 use crate::cli::LinkAt;
 use crate::project::{canonical, cargo, output, path_from, stdout};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value as Json;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -27,20 +27,61 @@ const SSH_OPTIONS: [&str; 6] = [
 ];
 
 /// Cargo options that would change what is built, or where to.
-const UNSUPPORTED: [&str; 7] = [
+const UNSUPPORTED: [&str; 8] = [
     "--release",
     "-r",
     "--profile",
     "--target",
     "--target-dir",
     "--manifest-path",
+    "-m",
     "--message-format",
+];
+
+/// Cargo options whose value may be the next argument.
+const WITH_VALUE: [&str; 20] = [
+    "--package",
+    "-p",
+    "--exclude",
+    "--bin",
+    "--example",
+    "--test",
+    "--bench",
+    "--features",
+    "-F",
+    "--jobs",
+    "-j",
+    "--color",
+    "--config",
+    "-Z",
+    "--profile",
+    "--target",
+    "--target-dir",
+    "--manifest-path",
+    "-m",
+    "--message-format",
+];
+
+/// With one of these, `cargo test` leaves out the doc tests.
+const TEST_TARGETS: [&str; 10] = [
+    "--lib",
+    "--bins",
+    "--bin",
+    "--examples",
+    "--example",
+    "--tests",
+    "--test",
+    "--benches",
+    "--bench",
+    "--all-targets",
 ];
 
 /// `ssh` exits with this when it, and not the command, failed.
 const SSH_FAILED: i32 = 255;
 /// A shell exits with this when there is no such program, and rsync passes it on.
 const NOT_FOUND: i32 = 127;
+/// Cargo exits with this when tests failed.
+const TESTS_FAILED: i32 = 101;
 /// How much of a hash names a project or a host: enough to tell them apart.
 const HASH_DIGITS: usize = 16;
 
@@ -99,14 +140,201 @@ pub fn take_options(
     Ok((Some(remote), rest))
 }
 
-/// Builds on the remote machine and returns the exit code for the user.
-/// `args` starts with the Cargo command.
+/// A Cargo command, read the way Cargo reads it.
+struct CommandLine {
+    /// `build`, `check`, `run` or `test`.
+    command: String,
+    options: Vec<CargoOption>,
+    /// The command for the build machine.
+    args_there: Vec<String>,
+    /// What the program or each test program gets.
+    program_args: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CargoOption {
+    name: String,
+    value: Option<String>,
+}
+
+impl CommandLine {
+    fn parse(args: &[String]) -> Result<Self> {
+        let (command, rest) = args.split_first().context("no Cargo command")?;
+        let is_run = command == "run";
+        let mut options = Vec::new();
+        let mut args_of_build = vec!["build".to_string()];
+        let mut program_args = Vec::new();
+        let mut rest = rest.iter().cloned();
+        while let Some(arg) = rest.next() {
+            if arg == "--" {
+                program_args.extend(rest);
+                break;
+            }
+            if !arg.starts_with('-') || arg == "-" {
+                program_args.push(arg);
+                if is_run {
+                    // Cargo reads no options after the first argument of the program.
+                    program_args.extend(rest);
+                    break;
+                }
+                continue; // the name of a test, which goes to the test programs
+            }
+            options.extend(read_options(&arg));
+            args_of_build.push(arg);
+            if let Some(last) = options.last_mut()
+                && last.value.is_none()
+                && WITH_VALUE.contains(&last.name.as_str())
+            {
+                last.value = rest.next();
+                args_of_build.extend(last.value.clone());
+            }
+        }
+        Ok(Self {
+            command: command.clone(),
+            options,
+            // Cargo reports what is wrong with the rest, so it gets all of it.
+            args_there: if is_run { args_of_build } else { args.to_vec() },
+            program_args,
+        })
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.options.iter().any(|o| o.name == name)
+    }
+
+    /// Settles which program `run` means, as far as that is clear before the build.
+    fn choose_program(&mut self, metadata: &Json) -> Result<()> {
+        let names_program = |o: &&CargoOption| o.name == "--bin" || o.name == "--example";
+        let named: BTreeSet<_> = self.options.iter().filter(names_program).collect();
+        if named.len() > 1 {
+            let names = named.iter().filter_map(|o| o.value.as_deref());
+            return Err(several_programs(names));
+        }
+        if !named.is_empty() {
+            return Ok(());
+        }
+        let Some(packages) = self.packages(metadata) else {
+            return Ok(());
+        };
+        let defaults = packages.iter().filter_map(|p| p["default_run"].as_str());
+        if let [name] = defaults.collect::<Vec<_>>().as_slice() {
+            self.args_there
+                .extend(["--bin".to_string(), name.to_string()]);
+            return Ok(());
+        }
+        let targets = packages.iter().filter_map(|p| p["targets"].as_array());
+        let is_program = |target: &&Json| {
+            let kinds = target["kind"].as_array();
+            kinds.is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+        };
+        let programs: Vec<_> = targets.flatten().filter(is_program).collect();
+        refuse_unless_one(&programs)
+    }
+
+    /// The packages that the command is for, unless only Cargo can tell.
+    fn packages<'a>(&self, metadata: &'a Json) -> Option<Vec<&'a Json>> {
+        let all = metadata["packages"].as_array()?;
+        let wanted: Vec<_> = self
+            .options
+            .iter()
+            .filter(|o| o.name == "--package" || o.name == "-p")
+            .collect();
+        if wanted.is_empty() {
+            let default = metadata["workspace_default_members"].as_array()?;
+            return Some(all.iter().filter(|p| default.contains(&p["id"])).collect());
+        }
+        let find = |option: &CargoOption| {
+            let spec = option.value.as_deref()?;
+            all.iter().find(|p| p["name"] == spec)
+        };
+        wanted.into_iter().map(find).collect()
+    }
+}
+
+/// The options in one argument, which may be short ones in a row, like `-qp app`.
+fn read_options(arg: &str) -> Vec<CargoOption> {
+    if arg.starts_with("--") {
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (arg, None),
+        };
+        let name = name.to_string();
+        return vec![CargoOption { name, value }];
+    }
+    let mut options = Vec::new();
+    let mut letters = arg.chars().skip(1); // the `-`
+    while let Some(letter) = letters.next() {
+        let name = format!("-{letter}");
+        let mut value = None;
+        if WITH_VALUE.contains(&name.as_str()) {
+            let rest: String = letters.by_ref().collect();
+            let rest = rest.strip_prefix('=').unwrap_or(&rest);
+            value = Some(rest.to_string()).filter(|v| !v.is_empty());
+        }
+        options.push(CargoOption { name, value });
+    }
+    options
+}
+
+/// `programs` are targets of `cargo metadata` or products of the build machine.
+fn refuse_unless_one(programs: &[&Json]) -> Result<()> {
+    match programs.len() {
+        0 => bail!("there is no program to run"),
+        1 => Ok(()),
+        _ => Err(several_programs(
+            programs.iter().filter_map(|p| p["name"].as_str()),
+        )),
+    }
+}
+
+fn several_programs<'a>(names: impl Iterator<Item = &'a str>) -> anyhow::Error {
+    let mut names: Vec<_> = names.collect();
+    names.sort();
+    anyhow!(
+        "there is more than one program to run: {}. \
+         Choose one with `--bin <NAME>`, `--example <NAME>` or `-p <PACKAGE>`",
+        names.join(", ")
+    )
+}
+
+/// Builds on the remote machine, runs programs and tests here, and returns the
+/// exit code for the user. `args` starts with the Cargo command.
 pub fn run(remote: &Remote, args: &[String]) -> Result<i32> {
-    refuse_unsupported(remote, args)?;
+    let mut line = CommandLine::parse(args)?;
+    refuse_unsupported(remote, &line)?;
     let checkout = Checkout::find()?;
+    if line.command == "run" {
+        line.choose_program(&checkout.metadata)?;
+    }
     let rust = Rust::find()?;
     warn_about_unsent_settings(&checkout);
+    // This gives the locks back: a program may run for hours, and the next
+    // build must not wait for it.
+    let products = match build(remote, &checkout, &rust, &line)? {
+        Built::Products(products) => products,
+        Built::Failed(code) => return Ok(code),
+    };
+    match line.command.as_str() {
+        "run" => {
+            let product = products.first().context("no program")?;
+            let mut program = program(&checkout, &rust, product)?;
+            let status = program.args(&line.program_args).status();
+            let status = status.with_context(|| format!("could not run {program:?}"))?;
+            Ok(status.code().unwrap_or(1))
+        }
+        "test" if !line.has("--no-run") => run_tests(&checkout, &rust, &line, products),
+        _ => Ok(0),
+    }
+}
 
+enum Built {
+    /// What the command is about, now in the target folder.
+    Products(Vec<Json>),
+    /// The exit code; the user knows why.
+    Failed(i32),
+}
+
+fn build(remote: &Remote, checkout: &Checkout, rust: &Rust, line: &CommandLine) -> Result<Built> {
     let local_dir = checkout.target_dir.join("cargo-speedup-remote");
     create_target_dir(&checkout.target_dir)?;
     fs::create_dir_all(&local_dir)?;
@@ -124,8 +352,8 @@ pub fn run(remote: &Remote, args: &[String]) -> Result<i32> {
         toolchain: None,
         thaw: false,
     };
-    server.send(&checkout, &local_dir.join("exclude"))?;
-    let has_same_platform = server.prepare(&rust)?;
+    server.send(checkout, &local_dir.join("exclude"))?;
+    let has_same_platform = server.prepare(rust)?;
     let link_at = match remote.link_at {
         Some(LinkAt::There) if !has_same_platform => {
             bail!("--link there is not supported yet when the two machines differ")
@@ -135,14 +363,40 @@ pub fn run(remote: &Remote, args: &[String]) -> Result<i32> {
         None => LinkAt::Here,
     };
     loop {
-        let answer = server.build(&rust.host, link_at, args)?;
+        let answer = server.build(&rust.host, link_at, &line.args_there)?;
         let code = answer["code"].as_i64().context("no exit code")?;
         if code != 0 {
-            return Ok(i32::try_from(code)?);
+            return Ok(Built::Failed(i32::try_from(code)?));
         }
         let made = answer["made"].as_array().context("no list of files")?;
-        match finish(&server, &checkout.target_dir, &local_dir, made)? {
-            Linked::Done => return Ok(0),
+        let of_kind = |kind: &'static str| made.iter().filter(move |p| p["kind"] == kind).cloned();
+        let mut only_there = Vec::new();
+        let products = match line.command.as_str() {
+            "run" => {
+                let programs: Vec<_> = of_kind("bin").collect();
+                refuse_unless_one(&programs.iter().collect::<Vec<_>>())?;
+                programs
+            }
+            "test" => {
+                let runs_here = |p: &Json| has_same_platform || rust.is_target_of(p);
+                let (here, there) = of_kind("test").partition(runs_here);
+                only_there = there;
+                here
+            }
+            _ => made.clone(),
+        };
+        match finish(&server, &checkout.target_dir, &local_dir, &products)? {
+            Linked::Done => {
+                if !only_there.is_empty() {
+                    let names = only_there.iter().filter_map(|p| p["name"].as_str());
+                    eprintln!(
+                        "cargo-speedup: tests of proc macros are built for the build machine \
+                         and were not run: {}",
+                        names.collect::<Vec<_>>().join(", ")
+                    );
+                }
+                return Ok(Built::Products(products));
+            }
             // As in a local build: the metadata that was kept there may promise
             // an instance of a generic function that is gone now.
             Linked::UndefinedSymbols(_) if !server.thaw => {
@@ -151,35 +405,98 @@ pub fn run(remote: &Remote, args: &[String]) -> Result<i32> {
             }
             Linked::UndefinedSymbols(output) => {
                 eprint!("{output}");
-                return Ok(1);
+                return Ok(Built::Failed(1));
             }
             Linked::Failed { code, output } => {
                 eprint!("{output}");
-                return Ok(code);
+                return Ok(Built::Failed(code));
             }
         }
     }
 }
 
-fn refuse_unsupported(remote: &Remote, args: &[String]) -> Result<()> {
+/// Runs the test programs one after the other, each in the folder of its package.
+fn run_tests(
+    checkout: &Checkout,
+    rust: &Rust,
+    line: &CommandLine,
+    mut tests: Vec<Json>,
+) -> Result<i32> {
+    // They come in the order in which they were compiled, which changes.
+    tests.sort_by_key(|test| {
+        let fields = ["package_dir", "name", "file"];
+        fields.map(|field| test[field].to_string())
+    });
+    let mut code = 0;
+    for test in &tests {
+        let mut program = program(checkout, rust, test)?;
+        let name = program.get_program().display().to_string();
+        eprintln!("cargo-speedup: running {name}");
+        program.current_dir(checkout.package_dir(test)?);
+        let status = program.args(&line.program_args).status().context(name)?;
+        if status.success() {
+            continue;
+        }
+        eprintln!("error: a test program failed ({status})");
+        if !line.has("--no-fail-fast") {
+            // Like Cargo, as a program with its own `main` may use another code.
+            return Ok(status.code().unwrap_or(TESTS_FAILED));
+        }
+        code = TESTS_FAILED;
+    }
+    if !TEST_TARGETS.iter().any(|name| line.has(name)) {
+        eprintln!("cargo-speedup: doc tests do not run in a remote build");
+    }
+    Ok(code)
+}
+
+/// Prepares to run a product of the build that is in the target folder.
+fn program(checkout: &Checkout, rust: &Rust, product: &Json) -> Result<Command> {
+    let mut program = Command::new(local_path(&checkout.target_dir, product)?);
+    program.env("CARGO_MANIFEST_DIR", checkout.package_dir(product)?);
+    if !rust.is_target_of(product) {
+        // The tests of a proc macro use the standard library as a shared one.
+        let (name, value) = library_path()?;
+        program.env(name, value);
+    }
+    Ok(program)
+}
+
+/// The variable that lets a program find the shared libraries of Rust.
+fn library_path() -> Result<(&'static str, OsString)> {
+    let rust_libs = stdout(Command::new("rustc").args(["--print", "target-libdir"]))?;
+    let mut folders = vec![PathBuf::from(rust_libs.trim_end())];
+    let name = if cfg!(target_os = "macos") {
+        "DYLD_FALLBACK_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+    match std::env::var_os(name) {
+        Some(set) => folders.extend(std::env::split_paths(&set)),
+        // What macOS uses as long as the variable is not set.
+        None if cfg!(target_os = "macos") => {
+            folders.extend(["/usr/local/lib".into(), "/usr/lib".into()]);
+        }
+        None => {}
+    }
+    Ok((name, std::env::join_paths(folders)?))
+}
+
+fn refuse_unsupported(remote: &Remote, line: &CommandLine) -> Result<()> {
     if cfg!(windows) {
         bail!("remote builds are not supported on Windows");
     }
     if remote.run_there {
         bail!("--run-there is not supported yet");
     }
-    let command = args.first().context("no Cargo command")?;
-    if command == "run" || command == "test" {
-        bail!("`{command}` is not supported yet on a remote machine; use `--remote=` to stay here");
+    if line.command == "test" && line.has("--doc") {
+        bail!("doc tests are not supported in a remote build; use `--remote=` to run them here");
     }
-    for arg in args.iter().take_while(|a| *a != "--") {
-        let name = arg.split('=').next().unwrap_or(arg);
-        if UNSUPPORTED.contains(&name) {
-            bail!(
-                "`{name}` is not supported in a remote build, which makes the dev profile \
-                 for this machine; use `--remote=` to build here"
-            );
-        }
+    if let Some(name) = UNSUPPORTED.iter().find(|name| line.has(name)) {
+        bail!(
+            "`{name}` is not supported in a remote build, which makes the dev profile \
+             for this machine; use `--remote=` to build here"
+        );
     }
     Ok(())
 }
@@ -221,6 +538,8 @@ struct Checkout {
     /// Where the command runs, relative to `root`.
     cwd: String,
     target_dir: PathBuf,
+    /// What `cargo metadata` says about the workspace.
+    metadata: Json,
     /// Our folder in Git's own one, which belongs to just this working tree.
     state_dir: PathBuf,
     ignores_lock_file: bool,
@@ -254,7 +573,15 @@ impl Checkout {
             root,
             cwd,
             target_dir: target_dir.context("no target directory")?.into(),
+            metadata,
         })
+    }
+
+    /// The folder on this machine of the package that `product` belongs to.
+    fn package_dir(&self, product: &Json) -> Result<PathBuf> {
+        let below_root = product["package_dir"].as_str().context("no package")?;
+        // Joining an empty path would leave a `/` at the end.
+        Ok(self.root.join(below_root).components().collect())
     }
 
     /// Relative to the home folder, which is where SSH starts.
@@ -464,6 +791,14 @@ impl Rust {
             bail!("remote builds need stable Rust, not {}", rust.release);
         }
         Ok(rust)
+    }
+
+    /// If a product of the build is for this machine by design. What Cargo makes
+    /// for the build machine is in another folder.
+    fn is_target_of(&self, product: &Json) -> bool {
+        let folder = Path::new("target").join(&self.host);
+        let file = product["file"].as_str();
+        file.is_some_and(|file| Path::new(file).starts_with(folder))
     }
 
     /// `check` is the answer of `remote-check`.
@@ -758,8 +1093,7 @@ fn finish(server: &Server, target_dir: &Path, local_dir: &Path, made: &[Json]) -
         if file.ends_with(".rlib") {
             continue; // of use only to Cargo
         }
-        let inside = file.strip_prefix("target/").context("odd file name")?;
-        let out = target_dir.join(inside);
+        let out = local_path(target_dir, product)?;
         fs::create_dir_all(out.parent().context("odd file name")?)?;
         let linked = match product["capture"].as_str() {
             Some(id) => capture::replay(&capture, id, &out)?,
@@ -774,6 +1108,13 @@ fn finish(server: &Server, target_dir: &Path, local_dir: &Path, made: &[Json]) -
         }
     }
     Ok(Linked::Done)
+}
+
+/// Where `finish` puts a product.
+fn local_path(target_dir: &Path, product: &Json) -> Result<PathBuf> {
+    let file = product["file"].as_str().context("a file without a name")?;
+    let inside = file.strip_prefix("target/").context("odd file name")?;
+    Ok(target_dir.join(inside))
 }
 
 /// Makes one word of `arg` for the shell of the build machine.
@@ -846,6 +1187,58 @@ mod tests {
         assert_eq!(shell_quote(""), "''");
     }
 
+    fn command_line(args: &str) -> CommandLine {
+        let args: Vec<_> = args.split(' ').map(String::from).collect();
+        CommandLine::parse(&args).unwrap()
+    }
+
+    #[test]
+    fn test_programs_get_the_name_of_a_test_and_what_follows_the_separator() {
+        let for_programs = |args: &str| command_line(args).program_args.join(" ");
+        for option in WITH_VALUE {
+            let args = format!("test {option} value name --no-fail-fast -- --nocapture x");
+            assert_eq!(for_programs(&args), "name --nocapture x", "{args}");
+        }
+        for args in [
+            "test name",
+            "test --no-run name",
+            "test -q name",
+            "test -p=app name",
+            "test -papp name",
+            "test -qp app name",
+            "test -vj4 name",
+            "test -j -1 name",
+            "test --test=a name",
+            "test --timings --workspace name -p app",
+        ] {
+            assert_eq!(for_programs(args), "name", "{args}");
+        }
+        assert_eq!(for_programs("test -p app"), "");
+        assert_eq!(for_programs("test -- -- a"), "-- a");
+        let args = "test -p app name -- x";
+        assert_eq!(command_line(args).args_there.join(" "), args);
+    }
+
+    #[test]
+    fn run_leaves_the_arguments_of_the_program_to_it() {
+        for (args, there, for_program) in [
+            ("run -p app -- a -- b", "build -p app", "a -- b"),
+            (
+                "run -p app a --release -- b",
+                "build -p app",
+                "a --release -- b",
+            ),
+            ("run --bin a -qF x", "build --bin a -qF x", ""),
+            ("run -q - -r", "build -q", "- -r"),
+        ] {
+            let line = command_line(args);
+            assert_eq!(line.args_there.join(" "), there);
+            assert_eq!(line.program_args.join(" "), for_program);
+            assert!(!line.has("--release"));
+        }
+        assert!(command_line("run -qr").has("-r"));
+    }
+
     #[test]
     fn settings_that_are_not_sent_are_named() {
         let set = [
@@ -897,6 +1290,7 @@ mod tests {
             root: canonical(&root).unwrap(),
             cwd: String::new(),
             target_dir: root.join("out"),
+            metadata: Json::Null,
             state_dir: PathBuf::new(),
             ignores_lock_file: false,
         };

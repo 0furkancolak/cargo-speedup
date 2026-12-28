@@ -317,6 +317,7 @@ struct Client {
 
 struct Ran {
     code: Option<i32>,
+    stdout: String,
     log: String,
 }
 
@@ -448,7 +449,10 @@ impl Client {
 
     /// Runs `cargo speedup` with these arguments and the build machine.
     fn remote(&self, args: &[&str]) -> Ran {
-        ran(self.speedup().args(args).args(["--remote", HOST]))
+        let (command, rest) = args.split_first().unwrap();
+        // Before a possible `--` in the rest.
+        let remote = [command, "--remote", HOST];
+        ran(self.speedup().args(remote).args(rest))
     }
 
     fn build(&self, args: &[&str]) -> Ran {
@@ -479,6 +483,7 @@ fn ran(command: &mut Command) -> Ran {
     let out = command.output().unwrap();
     Ran {
         code: out.status.code(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
         log: String::from_utf8(out.stderr).unwrap(),
     }
 }
@@ -751,8 +756,8 @@ fn a_server_that_cannot_build_is_reported() {
 fn unsupported_requests_do_not_reach_the_server() {
     let client = Client::new("unsupported");
     for args in [
-        &["run"][..],
-        &["test"],
+        &["test", "--doc"][..],
+        &["run", "-qr"],
         &["build", "--run-there"],
         &["build", "--release"],
         &["build", "--profile=release"],
@@ -995,7 +1000,18 @@ fn an_empty_list_of_sent_files_starts_over() {
 /// The scenario of the same name in `build.rs`, with the link made here.
 #[test]
 fn a_generic_instance_that_disappears_is_recovered_remotely() {
-    let client = Client::new("instance");
+    recovers_from_missing_symbols("instance", &["build"]);
+}
+
+#[test]
+fn run_recovers_from_missing_symbols() {
+    let run = recovers_from_missing_symbols("instance-run", &["run", "-p", "app"]);
+    assert_eq!(run.stdout, "<3>\n");
+}
+
+/// Uses `command` for the builds, the second of which needs the recovery.
+fn recovers_from_missing_symbols(name: &str, command: &[&str]) -> Ran {
+    let client = Client::new(name);
     let generic = "pub struct G<T>(pub T);\nimpl<T: std::fmt::Debug> G<T> { pub fn show(&self) \
                    -> String { format!(\"<{:?}>\", self.0) } }\n";
     let part = |body: &str| format!("{generic}pub fn part() -> String {{ {body} }}\n");
@@ -1005,15 +1021,19 @@ fn a_generic_instance_that_disappears_is_recovered_remotely() {
         "mid/src/lib.rs",
         "pub fn mid() -> String { low::part::G(3u16).show() }\n",
     );
-    client.build(&["--link", "here"]);
+    let command = [command, &["--link", "here"]].concat();
+    let first = client.remote(&command);
+    assert_eq!(first.code, Some(0), "{}", first.log);
 
     client.write("low/src/part.rs", &part("String::new()"));
-    let second = client.build(&["--link", "here"]);
+    let second = client.remote(&command);
+    assert_eq!(second.code, Some(0), "{}", second.log);
     assert!(second.log.contains("retrying"), "{}", second.log);
     assert_eq!(
         output_of(&client.product("app")),
         client.output_of_a_local_build()
     );
+    second
 }
 
 #[test]
@@ -1028,4 +1048,221 @@ fn a_symbol_that_stays_missing_is_reported_after_one_retry() {
     assert_eq!(ran.code, Some(1), "{}", ran.log);
     assert_eq!(ran.log.matches("retrying").count(), 1, "{}", ran.log);
     assert!(ran.log.contains("nowhere_to_be_found"), "{}", ran.log);
+}
+
+#[test]
+fn run_passes_arguments_and_the_exit_code() {
+    let client = Client::new("run");
+    client.write(
+        "app/src/main.rs",
+        "fn main() {\n\
+         let args: Vec<_> = std::env::args().skip(1).collect();\n\
+         let input = std::io::read_to_string(std::io::stdin()).unwrap();\n\
+         let folder = std::env::current_dir().unwrap();\n\
+         let package = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap();\n\
+         println!(\"{args:?} {input} {} {package}\", folder.display());\n\
+         std::process::exit(3) }\n",
+    );
+    let input = client.dir.join("input");
+    fs::write(&input, "typed").unwrap();
+    let root = client.root().canonicalize().unwrap();
+    for link in ["here", "there"] {
+        let run = ran(client
+            .speedup()
+            .args(["run", "-p", "app", "--link", link, "--", "a", "b c"])
+            .current_dir(client.root().join("low"))
+            .env("CARGO_SPEEDUP_REMOTE", HOST)
+            .stdin(fs::File::open(&input).unwrap()));
+        assert_eq!(run.code, Some(3), "{}", run.log);
+        let expected = format!(
+            "[\"a\", \"b c\"] typed {} {}\n",
+            root.join("low").display(),
+            root.join("app").display()
+        );
+        assert_eq!(run.stdout, expected);
+    }
+
+    client.write("app/src/main.rs", "fn main() { std::process::abort() }\n");
+    let killed = client.remote(&["run", "-p", "app"]);
+    assert_eq!(killed.code, Some(1), "{}", killed.log);
+}
+
+#[test]
+fn run_asks_for_a_name_when_there_are_two_programs() {
+    let client = Client::new("run-two");
+    client.write(
+        "app/src/bin/extra.rs",
+        "fn main() { println!(\"extra\"); }\n",
+    );
+    client.write(
+        "app/examples/shown.rs",
+        "fn main() { println!(\"shown\"); }\n",
+    );
+    let refused = |package: &str, why: &[&str]| {
+        let run = client.remote(&["run", "--link", "here", "-p", package]);
+        assert_eq!(run.code, Some(1), "{}", run.log);
+        for part in why {
+            assert!(run.log.contains(part), "{part}: {}", run.log);
+        }
+    };
+    refused("app", &["app, extra", "--bin"]);
+    refused("low", &["no program to run"]);
+    assert_eq!(client.commands(), "", "known before building");
+    // Which packages this means is for Cargo to say.
+    refused("ap*", &["app", "extra", "--bin"]);
+    assert!(client.commands().contains("remote-build"));
+    assert!(!client.product("app").exists());
+
+    let printed = |args: &[&str]| {
+        let run = client.remote(&[&["run", "--link", "here", "-p", "app"], args].concat());
+        assert_eq!(run.code, Some(0), "{}", run.log);
+        run.stdout
+    };
+    assert_eq!(printed(&["--example", "shown"]), "shown\n");
+    assert_eq!(printed(&["--bin", "app"]), "7\n");
+    assert!(!client.product("extra").exists(), "only one is linked");
+
+    let manifest = fs::read_to_string(client.root().join("app/Cargo.toml")).unwrap();
+    let with_default = manifest.replace("edition", "default-run = \"extra\"\nedition");
+    client.write("app/Cargo.toml", &with_default);
+    // As with Cargo, the other program is not even compiled.
+    client.write("app/src/main.rs", "fn main() { missing() }\n");
+    assert_eq!(printed(&[]), "extra\n");
+}
+
+#[test]
+fn a_failing_test_fails_the_command() {
+    let client = Client::new("failing-test");
+    client.write(
+        "app/tests/a.rs",
+        "#[test] fn fails() { println!(\"shown\"); panic!() }\n#[test] fn passes() {}\n",
+    );
+    client.write("app/tests/b.rs", "#[test] fn later() {}\n");
+    let test = |args: &[&str]| client.remote(&[&["test", "-p", "app"], args].concat());
+
+    let stopped = test(&["--link", "here"]);
+    assert_eq!(stopped.code, Some(101), "{}", stopped.log);
+    assert!(stopped.stdout.contains("fails ... FAILED"));
+    assert!(!stopped.stdout.contains("later"), "{}", stopped.stdout);
+    assert!(!client.product("app").exists(), "only tests are linked");
+
+    let all = test(&["--no-fail-fast"]);
+    assert_eq!(all.code, Some(101), "{}", all.log);
+    assert!(all.stdout.contains("later ... ok"), "{}", all.stdout);
+    let doc_tests = all.log.lines().filter(|l| l.contains("doc tests"));
+    assert_eq!(doc_tests.count(), 1, "{}", all.log);
+
+    // The name of a test goes to each program, and so does what follows `--`.
+    let one = test(&["passes", "--", "--nocapture"]);
+    assert_eq!(one.code, Some(0), "{}", one.log);
+    assert!(one.stdout.contains("passes ... ok"), "{}", one.stdout);
+    assert!(!one.stdout.contains("fails ..."), "{}", one.stdout);
+    assert!(!one.stdout.contains("later ..."), "{}", one.stdout);
+    let uncaptured = test(&["fails", "--", "--nocapture"]);
+    assert_eq!(uncaptured.code, Some(101), "{}", uncaptured.log);
+    assert!(uncaptured.stdout.contains("shown"));
+}
+
+#[test]
+fn no_run_links_the_tests_and_runs_nothing() {
+    let client = Client::new("no-run");
+    client.write("app/tests/a.rs", "#[test] fn fails() { panic!() }\n");
+    let args = ["test", "-p", "app", "--test", "a", "--no-run"];
+    let test = client.remote(&[&args[..], &["--link", "here"]].concat());
+    assert_eq!(test.code, Some(0), "{}", test.log);
+    assert_eq!(test.stdout, "");
+    let built = test.log.lines().find_map(|l| l.split_once(" built "));
+    let (_, program) = built.expect(&test.log);
+    let run = ran(&mut Command::new(program));
+    assert_eq!(run.code, Some(101), "{}", run.log);
+}
+
+#[test]
+fn tests_run_in_the_folder_of_their_package() {
+    let client = Client::new("test-folder");
+    // Not sent, so it can only be found on this machine.
+    client.write(".gitignore", "/target\n/low/data\n");
+    client.write("low/data", "here");
+    client.write(
+        "low/tests/reads.rs",
+        "#[test] fn reads() {\n\
+         assert_eq!(std::fs::read_to_string(\"data\").unwrap(), \"here\");\n\
+         let package = std::env::var_os(\"CARGO_MANIFEST_DIR\").unwrap();\n\
+         assert_eq!(std::env::current_dir().unwrap(), std::path::PathBuf::from(package)); }\n",
+    );
+    let test = client.remote(&["test", "--link", "here"]);
+    assert_eq!(test.code, Some(0), "{}{}", test.stdout, test.log);
+    assert!(test.stdout.contains("reads ... ok"), "{}", test.stdout);
+}
+
+#[test]
+fn a_build_does_not_wait_for_a_program_that_runs() {
+    let client = Client::new("running");
+    let (running, go) = (client.dir.join("running"), client.dir.join("go"));
+    client.write(
+        "app/src/main.rs",
+        &format!(
+            "fn main() {{ std::fs::write({running:?}, \"\").unwrap();\n\
+             for _ in 0..1200 {{ if std::path::Path::new({go:?}).exists() {{ return }}\n\
+             std::thread::sleep(std::time::Duration::from_millis(100)); }}\n\
+             std::process::exit(9) }}\n"
+        ),
+    );
+    let mut first = client
+        .speedup()
+        .args(["run", "-p", "app", "--link", "here", "--remote", HOST])
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    while !running.exists() {
+        assert!(first.try_wait().unwrap().is_none(), "the program ended");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    client.write("app/src/main.rs", "fn main() { println!(\"new\"); }\n");
+    let second = client.build(&["--link", "here"]);
+    assert!(!second.log.contains("waiting"), "{}", second.log);
+    assert_eq!(output_of(&client.product("app")), "new\n");
+    assert!(first.try_wait().unwrap().is_none(), "it still runs");
+    fs::write(go, "").unwrap();
+    assert!(first.wait().unwrap().success());
+}
+
+#[test]
+fn tests_of_a_proc_macro_run_only_on_the_same_platform() {
+    let client = Client::new("macro-tests");
+    client.write(
+        "mid/Cargo.toml",
+        "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [lib]\nproc-macro = true\n",
+    );
+    client.write("mid/src/lib.rs", "#[test] fn in_the_macro() {}\n");
+    client.write("mid/tests/user.rs", "#[test] fn beside_the_macro() {}\n");
+    let test = |options: &[&str]| {
+        let test = client.remote(&[&["test", "-p", "mid"], options].concat());
+        assert_eq!(test.code, Some(0), "{}", test.log);
+        assert!(test.stdout.contains("beside_the_macro ... ok"));
+        test
+    };
+    for link in ["here", "there"] {
+        let same = test(&["--link", link]);
+        assert!(same.stdout.contains("in_the_macro ... ok"), "{}", same.log);
+        assert!(!same.log.contains("were not run"), "{}", same.log);
+    }
+
+    let real = env!("CARGO_BIN_EXE_cargo-speedup");
+    write_script(
+        &client.server_home().join(".cargo/bin/cargo-speedup"),
+        &format!(
+            "if [ \"$1\" = remote-check ]; then\n\
+             '{real}' \"$@\" | sed 's/\"host\":\"[^\"]*\"/\"host\":\"another\"/'\n\
+             else exec '{real}' \"$@\"; fi\n"
+        ),
+    );
+    let other = test(&[]);
+    assert!(!other.stdout.contains("in_the_macro"), "{}", other.stdout);
+    let not_run = other
+        .log
+        .lines()
+        .filter(|l| l.contains("were not run: mid"));
+    assert_eq!(not_run.count(), 1, "{}", other.log);
 }

@@ -8,7 +8,7 @@ Like the Cargo command, but does not recompile the crates above an edited one
 when the edit cannot affect them. With --explain, shows what was compiled, what
 was skipped, and why.
 
-`build` and `check` can use another machine to compile; this one links:
+Another machine can compile; this one links, and runs programs and tests:
       --remote <HOST>            SSH name of the machine; `--remote=` for none
                                  [default: $CARGO_SPEEDUP_REMOTE]
       --link <here|there>        Where to link [default: there if both machines
