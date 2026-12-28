@@ -3,10 +3,33 @@
 use crate::project::cargo;
 use crate::wrapper::LOG;
 use anyhow::{Result, bail};
+use std::ffi::OsString;
 use std::fmt::Write;
 use std::fs;
+use std::process::{Command, ExitStatus, Stdio};
 
 pub fn run(args: &[String]) -> Result<i32> {
+    run_cargo(args, |cargo| Ok(cargo.status()?))
+}
+
+/// Like `run`, but with more variables, and returns Cargo's stdout.
+pub fn run_with(args: &[String], env: &[(String, OsString)]) -> Result<(i32, String)> {
+    let mut stdout = String::new();
+    let code = run_cargo(args, |cargo| {
+        let vars = env.iter().map(|(name, value)| (name, value));
+        let out = cargo.envs(vars).stderr(Stdio::inherit()).output()?;
+        stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        Ok(out.status)
+    })?;
+    Ok((code, stdout))
+}
+
+/// `start` runs the prepared command. `run` must leave stdin and stdout alone,
+/// as `cargo run` hands them to the user's program.
+fn run_cargo(
+    args: &[String],
+    mut start: impl FnMut(&mut Command) -> Result<ExitStatus>,
+) -> Result<i32> {
     for var in [
         "RUSTC_WORKSPACE_WRAPPER",
         "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
@@ -20,11 +43,12 @@ pub fn run(args: &[String]) -> Result<i32> {
     let mut code = 1;
     for attempt in 0..2 {
         let _ = fs::remove_file(&log);
-        let status = cargo()
+        let mut cargo = cargo();
+        cargo
             .args(&args)
             .env("RUSTC_WORKSPACE_WRAPPER", std::env::current_exe()?)
-            .env(LOG, &log)
-            .status()?;
+            .env(LOG, &log);
+        let status = start(&mut cargo)?;
         code = status.code().unwrap_or(1);
         let text = fs::read_to_string(&log).unwrap_or_default();
         let _ = fs::remove_file(&log);

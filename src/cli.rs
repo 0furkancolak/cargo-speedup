@@ -73,6 +73,34 @@ pub enum Action {
     /// `build`, `check`, `run` or `test`, with its arguments.
     Build(Vec<String>),
     Print(String),
+    // Run by the client of a remote build, not by people: not in the help.
+    RemoteCheck {
+        dir: PathBuf,
+        target: String,
+    },
+    RemoteBuild(RemoteBuild),
+}
+
+/// Where the programs of a remote build are linked, as the client sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkAt {
+    /// On the client; the build machine only records the link.
+    Here,
+    /// On the build machine.
+    There,
+}
+
+#[derive(Debug)]
+pub struct RemoteBuild {
+    /// The project folder, with the source in `src`.
+    pub dir: PathBuf,
+    pub target: String,
+    pub link_at: LinkAt,
+    /// First forget the metadata that was kept from earlier builds.
+    pub thaw: bool,
+    /// `build`, `check` or `test`.
+    pub command: String,
+    pub args: Vec<String>,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Action> {
@@ -101,6 +129,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Action> {
             bail!("`apply` takes no arguments, found `{extra}`");
         }
         return Ok(Action::Apply);
+    }
+    if args.next_if(|a| a == "remote-check").is_some() {
+        return remote_check(args);
+    }
+    if args.next_if(|a| a == "remote-build").is_some() {
+        return remote_build(args);
     }
     while let Some(arg) = args.next() {
         let (name, mut inline) = match arg.split_once('=') {
@@ -180,6 +214,52 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Action> {
     Ok(Action::Run(o))
 }
 
+fn remote_check(args: impl Iterator<Item = String>) -> Result<Action> {
+    let args: Vec<String> = args.collect();
+    let [flag, dir, target] = args.as_slice() else {
+        bail!("`remote-check` needs --dir <DIR> <TARGET>");
+    };
+    if flag != "--dir" {
+        bail!("unknown option `{flag}` for `remote-check`");
+    }
+    Ok(Action::RemoteCheck {
+        dir: dir.into(),
+        target: target.clone(),
+    })
+}
+
+fn remote_build(mut args: impl Iterator<Item = String>) -> Result<Action> {
+    let (mut dir, mut target, mut link_at, mut thaw) = (None, None, None, false);
+    while let Some(arg) = args.next().filter(|a| a != "--") {
+        let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--dir" => dir = Some(value()?.into()),
+            "--target" => target = Some(value()?),
+            "--link" => {
+                link_at = Some(match value()?.as_str() {
+                    "here" => LinkAt::Here,
+                    "there" => LinkAt::There,
+                    v => bail!("cannot link `{v}`: use here or there"),
+                })
+            }
+            "--thaw" => thaw = true,
+            other => bail!("unknown option `{other}` for `remote-build`"),
+        }
+    }
+    let command = args
+        .next()
+        .filter(|c| ["build", "check", "test"].contains(&c.as_str()))
+        .context("`remote-build` needs build, check or test after `--`")?;
+    Ok(Action::RemoteBuild(RemoteBuild {
+        dir: dir.context("`remote-build` needs --dir")?,
+        target: target.context("`remote-build` needs --target")?,
+        link_at: link_at.context("`remote-build` needs --link")?,
+        thaw,
+        command,
+        args: args.collect(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +302,10 @@ mod tests {
             "--nope",
             "apply x",
             "-- --release",
+            "remote-check x",
+            "remote-build --dir d --target t --link here",
+            "remote-build --dir d --target t --link here -- run",
+            "remote-build --dir d --target t -- build",
         ] {
             assert!(run(bad).is_err(), "{bad}");
         }

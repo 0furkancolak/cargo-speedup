@@ -177,7 +177,6 @@ fn store(file: &Path, inputs: &Path) -> Result<String> {
 }
 
 /// The id of the recorded link that `file` stands for, if it is one.
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn captured_id(file: &Path) -> Result<Option<String>> {
     // The file may be a large binary; a marker is shorter than this.
     let mut start = Vec::new();
@@ -231,7 +230,6 @@ fn read_record(file: &Path) -> Result<Vec<Json>> {
 }
 
 /// Deletes the inputs that no record names any more.
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn remove_unused_inputs(dir: &Path) -> Result<()> {
     if !dir.join("in").is_dir() {
         return Ok(()); // no link was recorded yet

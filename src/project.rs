@@ -27,7 +27,7 @@ pub fn cargo() -> Command {
 
 /// Without symlinks, so that paths can be compared. On Windows this gives
 /// `\\?\C:\...`, which not every tool understands, so shorten it.
-fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     let real = path.canonicalize()?;
     let short = real.to_str().and_then(|p| p.strip_prefix(r"\\?\"));
     Ok(match short {
@@ -36,7 +36,7 @@ fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     })
 }
 
-fn stdout(cmd: &mut Command) -> Result<String> {
+pub(crate) fn stdout(cmd: &mut Command) -> Result<String> {
     let out = cmd
         .output()
         .with_context(|| format!("could not run {cmd:?}"))?;

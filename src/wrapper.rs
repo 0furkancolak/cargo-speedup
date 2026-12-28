@@ -25,6 +25,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Set by `cargo speedup build`; names the file for reporting what happened.
 pub const LOG: &str = "CARGO_SPEEDUP_LOG";
 
+/// In every root of a target directory; holds what is remembered of its units.
+const STATE_DIR: &str = "cargo-speedup-state";
+
 pub fn main(args: Vec<OsString>) -> ! {
     let code = run(&args).unwrap_or_else(|e| {
         eprintln!("error: cargo-speedup: {e:#}");
@@ -96,6 +99,7 @@ struct Unit {
     /// `<out_dir>/lib<name><hash>`, without an extension.
     stem: String,
     externs: Vec<PathBuf>,
+    state_dir: PathBuf,
     state_file: PathBuf,
 }
 
@@ -168,6 +172,7 @@ impl Unit {
         let target = out_dir
             .ancestors()
             .find(|d| d.join("CACHEDIR.TAG").is_file())?;
+        let state_dir = target.join(STATE_DIR);
         let id = blake3::hash(format!("{}{name}{extra}", out_dir.display()).as_bytes());
         Some(Self {
             args: args.iter().map(|a| a.to_string()).collect(),
@@ -180,9 +185,8 @@ impl Unit {
                     .iter()
                     .any(|t| matches!(*t, "proc-macro" | "dylib" | "cdylib")),
             stem: format!("lib{name}{extra}"),
-            state_file: target
-                .join("cargo-speedup-state")
-                .join(format!("{name}-{}.json", &id.to_hex()[..16])),
+            state_file: state_dir.join(format!("{name}-{}.json", &id.to_hex()[..16])),
+            state_dir,
             name: name.to_string(),
             out_dir,
             externs,
@@ -442,8 +446,7 @@ impl State {
             "outputs": self.outputs, "messages": self.messages, "frozen": self.frozen,
             "rmeta": unit.output("rmeta"),
         });
-        let dir = unit.state_file.parent().context("no state directory")?;
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(&unit.state_dir)?;
         let tmp = unit
             .state_file
             .with_extension(format!("tmp{}", std::process::id()));
@@ -804,7 +807,7 @@ pub(crate) const UNDEFINED: &[&str] = &[
 /// Binaries, tests, proc macros: always compiled and linked for real.
 fn link(args: &[OsString], unit: &Unit) -> Result<i32> {
     let mut args = args.to_vec();
-    if unit.for_linux && unit.shared && !frozen_states(unit).is_empty() {
+    if unit.for_linux && unit.shared && !frozen_states(&unit.state_dir).is_empty() {
         // On Linux, shared libraries may have undefined symbols unless told
         // otherwise, and would then fail only when loaded.
         args.push("-Clink-arg=-Wl,-z,defs".into());
@@ -819,16 +822,15 @@ fn link(args: &[OsString], unit: &Unit) -> Result<i32> {
     // Old metadata may promise an instance of a generic function that the new
     // code no longer contains. Rare, and the linker notices.
     let missing = |l: &String| UNDEFINED.iter().any(|u| l.contains(u));
-    if code != 0 && lines.iter().any(missing) && thaw(unit) {
+    if code != 0 && lines.iter().any(missing) && thaw(&unit.state_dir) {
         log("retry");
     }
     Ok(code)
 }
 
 /// State files and metadata of crates that kept their old metadata.
-fn frozen_states(unit: &Unit) -> Vec<(PathBuf, PathBuf)> {
-    let entries = unit.state_file.parent().and_then(|d| fs::read_dir(d).ok());
-    entries
+fn frozen_states(state_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    fs::read_dir(state_dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -842,9 +844,20 @@ fn frozen_states(unit: &Unit) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
+/// Forgets the metadata kept anywhere in a target directory.
+pub fn thaw_in(target_dir: &Path) -> bool {
+    // Cargo makes one more root, with its own state, per `--target`.
+    let per_target = fs::read_dir(target_dir).into_iter().flatten().flatten();
+    let mut thawed = thaw(&target_dir.join(STATE_DIR));
+    for root in per_target {
+        thawed |= thaw(&root.path().join(STATE_DIR));
+    }
+    thawed
+}
+
 /// Forget kept metadata, so that Cargo rebuilds those crates in full.
-fn thaw(unit: &Unit) -> bool {
-    let frozen = frozen_states(unit);
+fn thaw(state_dir: &Path) -> bool {
+    let frozen = frozen_states(state_dir);
     for (state, rmeta) in &frozen {
         let _ = fs::remove_file(rmeta);
         let _ = fs::remove_file(state);
@@ -855,6 +868,26 @@ fn thaw(unit: &Unit) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thaws_the_state_of_every_target() {
+        let dir = std::env::temp_dir().join(format!("speedup-thaw-{}", std::process::id()));
+        let mut kept = Vec::new();
+        for root in [dir.clone(), dir.join("some-target")] {
+            let state_dir = root.join(STATE_DIR);
+            fs::create_dir_all(&state_dir).unwrap();
+            let rmeta = root.join("a.rmeta");
+            fs::write(&rmeta, "").unwrap();
+            let state = json!({"frozen": true, "rmeta": rmeta});
+            fs::write(state_dir.join("a.json"), state.to_string()).unwrap();
+            kept.extend([rmeta, state_dir.join("a.json")]);
+        }
+
+        assert!(thaw_in(&dir));
+        assert!(kept.iter().all(|file| !file.exists()));
+        assert!(!thaw_in(&dir));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn metadata_is_only_kept_for_unoptimized_crates() {

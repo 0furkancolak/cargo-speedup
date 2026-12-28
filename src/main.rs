@@ -8,6 +8,7 @@ mod measure;
 mod project;
 mod rlib;
 mod search;
+mod serve;
 mod settings;
 mod wrapper;
 
@@ -48,6 +49,8 @@ fn run() -> Result<()> {
         }
         Action::Build(args) => std::process::exit(build::run(&args)?),
         Action::Run(opts) => tune(&opts)?,
+        Action::RemoteCheck { dir, target } => serve::check(&dir, &target)?,
+        Action::RemoteBuild(request) => serve::build(&request)?,
     }
     Ok(())
 }

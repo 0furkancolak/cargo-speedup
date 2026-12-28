@@ -1,0 +1,180 @@
+//! The build machine's side of a remote build. The client runs these commands
+//! over SSH and reads the last line of stdout; people read stderr.
+
+use crate::cli::{LinkAt, RemoteBuild};
+use crate::project::{canonical, stdout};
+use crate::{build, capture, wrapper};
+use anyhow::{Context, Result};
+use serde_json::{Value as Json, json};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Tells rustup to report a missing toolchain, not to install it.
+const NO_INSTALL: (&str, &str) = ("RUSTUP_AUTO_INSTALL", "0");
+
+/// Reports which Rust the project in `dir` gets here, and what else is there.
+pub fn check(dir: &Path, target: &str) -> Result<()> {
+    enter_source(dir)?;
+    let version = stdout(rustc().arg("-vV"))?;
+    let field = |name: &str| version.lines().find_map(|l| l.strip_prefix(name));
+    let target_libs = stdout(rustc().args(["--print", "target-libdir", "--target", target]));
+    let cc = Command::new("cc").arg("--version").output();
+    let answer = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "host": field("host: "),
+        "release": field("release: "),
+        "commit": field("commit-hash: "),
+        "has_target": target_libs.is_ok_and(|d| Path::new(d.trim()).is_dir()),
+        "has_cc": cc.is_ok_and(|c| c.status.success()),
+    });
+    println!("{answer}");
+    Ok(())
+}
+
+/// Builds the project and reports Cargo's exit code and what was made.
+pub fn build(request: &RemoteBuild) -> Result<()> {
+    let dir = enter_source(&request.dir)?;
+    let target_dir = dir.join("target");
+    let capture_dir = dir.join("capture");
+    let (name, value) = NO_INSTALL;
+    let mut env = vec![
+        (name.to_string(), value.into()),
+        ("CARGO_TARGET_DIR".to_string(), target_dir.clone().into()),
+    ];
+    if request.link_at == LinkAt::Here {
+        env.extend(capture_env(&request.target, &target_dir, &capture_dir)?);
+    }
+    if request.thaw {
+        wrapper::thaw_in(&target_dir);
+    }
+    let (code, messages) = build::run_with(&cargo_args(request), &env)?;
+    if code == 0
+        && request.link_at == LinkAt::Here
+        && let Err(e) = capture::remove_unused_inputs(&capture_dir)
+    {
+        eprintln!("warning: could not remove old linker inputs: {e:#}");
+    }
+    let answer = json!({"code": code, "made": made(&messages, &dir)?});
+    println!("{answer}");
+    Ok(())
+}
+
+/// Goes to the project's source, so that its own toolchain file and Cargo
+/// configuration apply. Returns the project folder.
+fn enter_source(dir: &Path) -> Result<PathBuf> {
+    let dir = canonical(dir).with_context(|| dir.display().to_string())?;
+    let source = dir.join("src");
+    std::env::set_current_dir(&source).with_context(|| source.display().to_string())?;
+    Ok(dir)
+}
+
+fn rustc() -> Command {
+    let mut rustc = Command::new("rustc");
+    let (name, value) = NO_INSTALL;
+    rustc.env(name, value);
+    rustc
+}
+
+/// Makes this program the linker for the client's target.
+fn capture_env(
+    target: &str,
+    target_dir: &Path,
+    capture_dir: &Path,
+) -> Result<Vec<(String, OsString)>> {
+    let triple = target.replace('-', "_").to_uppercase();
+    let mut env = vec![
+        (
+            format!("CARGO_TARGET_{triple}_LINKER"),
+            std::env::current_exe()?.into(),
+        ),
+        (capture::DIR.to_string(), capture_dir.into()),
+        // Build scripts and proc macros are outside this folder.
+        (capture::ONLY.to_string(), target_dir.join(target).into()),
+    ];
+    // Otherwise rustc runs `strip` or `dsymutil` on the file that a recorded
+    // link leaves, which is not a program.
+    for profile in ["DEV", "RELEASE"] {
+        env.push((format!("CARGO_PROFILE_{profile}_STRIP"), "none".into()));
+        env.push((
+            format!("CARGO_PROFILE_{profile}_SPLIT_DEBUGINFO"),
+            "unpacked".into(),
+        ));
+    }
+    Ok(env)
+}
+
+/// The client's Cargo arguments, with ours before a possible `--`.
+fn cargo_args(request: &RemoteBuild) -> Vec<String> {
+    let mut args = vec![
+        request.command.clone(),
+        "--target".to_string(),
+        request.target.clone(),
+        "--message-format=json-render-diagnostics".to_string(),
+    ];
+    let no_run = "--no-run".to_string();
+    if request.command == "test" && !request.args.contains(&no_run) {
+        args.push(no_run);
+    }
+    args.extend_from_slice(&request.args);
+    args
+}
+
+/// Lists what Cargo made for the packages in the project. Paths are relative,
+/// as the project is in another place on the client: `file` to the project
+/// folder, `package_dir` to the source.
+fn made(messages: &str, dir: &Path) -> Result<Vec<Json>> {
+    let source = dir.join("src");
+    let mut made = Vec::new();
+    for line in messages.lines() {
+        let Ok(message) = serde_json::from_str::<Json>(line) else {
+            eprintln!("{line}"); // printed by a proc macro
+            continue;
+        };
+        if message["reason"] != "compiler-artifact" {
+            continue;
+        }
+        let manifest = Path::new(message["manifest_path"].as_str().context("no manifest")?);
+        let Some(package_dir) = manifest
+            .parent()
+            .and_then(|package| package.strip_prefix(&source).ok())
+        else {
+            continue; // a dependency from elsewhere
+        };
+        for (kind, file) in products(&message) {
+            let file = Path::new(file);
+            let inside = file
+                .strip_prefix(dir)
+                .with_context(|| format!("{} is outside the project", file.display()))?;
+            made.push(json!({
+                "name": message["target"]["name"],
+                "file": inside,
+                "capture": capture::captured_id(file)?,
+                "kind": kind,
+                "package_dir": package_dir,
+            }));
+        }
+    }
+    Ok(made)
+}
+
+/// The files of one Cargo message that a client can use, with their kind.
+fn products(message: &Json) -> Vec<(&'static str, &str)> {
+    if let Some(program) = message["executable"].as_str() {
+        let is_test = message["profile"]["test"] == true;
+        return vec![(if is_test { "test" } else { "bin" }, program)];
+    }
+    let kinds = message["target"]["kind"].as_array().into_iter().flatten();
+    let only_for_the_build = kinds
+        .filter_map(Json::as_str)
+        .any(|k| k == "custom-build" || k == "proc-macro");
+    if only_for_the_build {
+        return vec![];
+    }
+    let files = message["filenames"].as_array().into_iter().flatten();
+    files
+        .filter_map(Json::as_str)
+        .filter(|f| !f.ends_with(".rmeta"))
+        .map(|f| ("lib", f))
+        .collect()
+}
