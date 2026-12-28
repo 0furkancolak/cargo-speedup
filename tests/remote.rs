@@ -164,6 +164,49 @@ fn link_steps_are_captured_but_build_scripts_run() {
 }
 
 #[test]
+fn crates_above_a_private_edit_are_skipped() {
+    let server = Server::new("skip");
+    let package = |name: &str, dependencies: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\n{dependencies}"
+        )
+    };
+    server.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\", \"mid\", \"low\"]\nresolver = \"2\"\n",
+    );
+    server.write("low/Cargo.toml", &package("low", ""));
+    server.write("low/src/lib.rs", "pub fn low() -> u32 { 7 }\n");
+    server.write(
+        "mid/Cargo.toml",
+        &package("mid", "low = { path = \"../low\" }\n"),
+    );
+    server.write("mid/src/lib.rs", "pub fn mid() -> u32 { low::low() }\n");
+    server.write(
+        "app/Cargo.toml",
+        &package("app", "mid = { path = \"../mid\" }\n"),
+    );
+    server.write(
+        "app/src/main.rs",
+        "fn main() { println!(\"{}\", mid::mid()); }\n",
+    );
+    let first = server.build(&["--link", "here"], &["build"]);
+    assert_eq!(first.code, 0, "{}", first.log);
+    assert_eq!(server.link_and_run(first.only("bin")), "7\n");
+
+    server.write("low/src/lib.rs", "pub fn low() -> u32 { 80 }\n");
+    let second = server.build(&["--link", "here"], &["build"]);
+    assert_eq!(second.code, 0, "{}", second.log);
+    assert!(
+        second.log.contains("cargo-speedup: skipped 1 crate"),
+        "{}",
+        second.log
+    );
+    assert_eq!(server.link_and_run(second.only("bin")), "80\n");
+}
+
+#[test]
 fn tests_are_built_but_not_run_and_errors_are_reported() {
     let server = Server::new("modes");
     let tests = server.build(&["--link", "here"], &["test", "-p", "app", "--", "passes"]);

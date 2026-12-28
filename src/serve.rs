@@ -92,14 +92,19 @@ fn capture_env(
         // Build scripts and proc macros are outside this folder.
         (capture::ONLY.to_string(), target_dir.join(target).into()),
     ];
-    // Otherwise rustc runs `strip` or `dsymutil` on the file that a recorded
-    // link leaves, which is not a program.
+    let is_apple = target.contains("-apple-");
     for profile in ["DEV", "RELEASE"] {
+        // Otherwise rustc may run `strip` on the file that a recorded link
+        // leaves, which is not a program.
         env.push((format!("CARGO_PROFILE_{profile}_STRIP"), "none".into()));
-        env.push((
-            format!("CARGO_PROFILE_{profile}_SPLIT_DEBUGINFO"),
-            "unpacked".into(),
-        ));
+        if is_apple {
+            // The same for `dsymutil`, which only Apple targets use. On Linux,
+            // split debuginfo would stop crates from being skipped.
+            env.push((
+                format!("CARGO_PROFILE_{profile}_SPLIT_DEBUGINFO"),
+                "unpacked".into(),
+            ));
+        }
     }
     Ok(env)
 }
@@ -177,4 +182,20 @@ fn products(message: &Json) -> Vec<(&'static str, &str)> {
         .filter(|f| !f.ends_with(".rmeta"))
         .map(|f| ("lib", f))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debuginfo_is_only_split_for_apple_targets() {
+        let split = |target: &str| {
+            let env = capture_env(target, Path::new("target"), Path::new("capture")).unwrap();
+            let names = env.into_iter().map(|(name, _)| name);
+            names.filter(|n| n.ends_with("_SPLIT_DEBUGINFO")).count()
+        };
+        assert_eq!(split("aarch64-apple-darwin"), 2, "dev and release");
+        assert_eq!(split("x86_64-unknown-linux-gnu"), 0);
+    }
 }
