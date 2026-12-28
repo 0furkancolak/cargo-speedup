@@ -51,6 +51,7 @@ fn run() -> Result<()> {
         Action::Build(args) => std::process::exit(build::run(&args)?),
         Action::Run(opts) => tune(&opts)?,
         Action::RemoteCheck { dir, cwd, target } => serve::check(&dir, &cwd, &target)?,
+        Action::RemoteForget { dir } => serve::forget(&dir)?,
         Action::RemoteBuild(request) => serve::build(&request)?,
     }
     Ok(())

@@ -564,6 +564,7 @@ fn ignored_and_deleted_files_are_not_on_the_server() {
     }
     client.write("untracked/plain", "");
     client.write("low/src/part2.rs", "");
+    client.git(&["add", "low"]);
     client.build(&["--link", "here"]);
     let source = client.server_source();
     for file in ignored {
@@ -712,10 +713,17 @@ fn a_server_that_cannot_build_is_reported() {
     };
     let log = answer(("version", "0.0.1".into()));
     assert!(log.contains("0.0.1"), "{log}");
+    let install = format!(
+        "ssh {HOST} cargo install --locked --git {} --tag v{}",
+        env!("CARGO_PKG_REPOSITORY"),
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(log.contains(&install), "{log}");
     let log = answer(("has_target", false.into()));
     assert!(log.contains("rustup target add"), "{log}");
     let log = answer(("has_cc", false.into()));
     assert!(log.contains("`cc`"), "{log}");
+    assert!(log.contains("apt install build-essential"), "{log}");
     assert!(!client.commands().contains("remote-build"));
 
     fs::remove_file(&speedup).unwrap();
@@ -727,6 +735,12 @@ fn a_server_that_cannot_build_is_reported() {
     let built = client.remote(&["build"]);
     assert_eq!(built.code, Some(1), "{}", built.log);
     assert!(built.log.contains("not installed"), "{}", built.log);
+    assert!(built.log.contains(&install), "{}", built.log);
+
+    write_script(&client.dir.join("bin/rsync"), "exit 12\n");
+    let built = client.remote(&["build"]);
+    assert_eq!(built.code, Some(1), "{}", built.log);
+    assert!(built.log.contains("apt install rsync"), "{}", built.log);
 }
 
 #[test]
@@ -771,4 +785,137 @@ fn a_second_build_of_the_checkout_waits() {
     std::io::Read::read_to_string(&mut log, &mut line).unwrap();
     assert!(second.wait().unwrap().success(), "{line}");
     assert!(client.commands().len() > sent.len());
+}
+
+#[test]
+fn a_file_that_becomes_ignored_is_removed_from_the_server() {
+    let client = Client::new("becomes-ignored");
+    client.write("low/src/gen.rs", "pub const N: u32 = 1;\n");
+    client.write(
+        "low/src/lib.rs",
+        "mod gen;\npub fn low() -> u32 { gen::N }\n",
+    );
+    client.build(&["--link", "here"]);
+    assert_eq!(output_of(&client.product("app")), "1\n");
+    let source = client.server_source();
+
+    // This one is cut off when the files are there, but the client does not
+    // know it.
+    client.write("late/.env", "secret");
+    let real = Command::new("sh").args(["-c", "command -v rsync"]).output();
+    let real = String::from_utf8(real.unwrap().stdout).unwrap();
+    let rsync = client.dir.join("bin/rsync");
+    write_script(&rsync, &format!("'{}' \"$@\"\nexit 12\n", real.trim_end()));
+    assert_eq!(client.remote(&["build"]).code, Some(1));
+    fs::remove_file(rsync).unwrap();
+    assert!(source.join("late/.env").exists());
+
+    client.write("Cargo.lock", "version = 4\n");
+    client.write(".gitignore", "/target\ngen.rs\n.env\nCargo.lock\n");
+    client.write("low/src/gen.rs", "pub const N: u32 = 2;\n");
+    let built = client.remote(&["build", "--link", "here"]);
+    assert_eq!(built.code, Some(101), "{}", built.log);
+    assert!(built.log.contains("gen.rs"), "{}", built.log);
+    let unsent = "not sent to the build machine: Cargo.lock";
+    assert!(built.log.contains(unsent), "{}", built.log);
+    assert!(!source.join("low/src/gen.rs").exists());
+    assert!(!source.join("late").exists(), "nor an empty folder");
+}
+
+#[test]
+fn files_made_on_the_server_survive_the_next_build() {
+    let client = Client::new("generated");
+    client.write(".gitignore", "/target\n/app/made.rs\n");
+    client.write(
+        "app/build.rs",
+        "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); \
+         std::fs::write(\"made.rs\", \"5\").unwrap(); }\n",
+    );
+    let main = |greeting: &str| {
+        let text =
+            format!("fn main() {{ println!(\"{greeting} {{}}\", include!(\"../made.rs\")); }}\n");
+        client.write("app/src/main.rs", &text);
+    };
+    main("a");
+    client.build(&["--link", "here"]);
+    assert_eq!(output_of(&client.product("app")), "a 5\n");
+    main("b");
+    client.build(&["--link", "here"]);
+    assert_eq!(output_of(&client.product("app")), "b 5\n");
+    assert!(client.server_source().join("app/made.rs").exists());
+}
+
+#[test]
+fn nothing_outside_the_source_is_removed() {
+    let client = Client::new("outside");
+    client.build(&[]);
+    let source = client.server_source();
+    let outside = client.dir.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("kept"), "").unwrap();
+    fs::write(source.join("gone"), "").unwrap();
+    std::os::unix::fs::symlink(&outside, source.join("link")).unwrap();
+    let names = client.dir.join("names");
+    fs::write(
+        &names,
+        "link/kept\0../../../../../outside/kept\0missing/x\0gone\0",
+    )
+    .unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_cargo-speedup"))
+        .args(["remote-forget", "--dir"])
+        .arg(source.parent().unwrap())
+        .stdin(fs::File::open(names).unwrap())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(outside.join("kept").exists());
+    assert!(!source.join("gone").exists());
+}
+
+#[test]
+fn two_workspaces_of_one_checkout_do_not_build_at_once() {
+    use std::io::{BufRead, Read};
+    let client = Client::new("workspaces");
+    client.write(".gitignore", "target\n");
+    client.write(
+        "second/Cargo.toml",
+        "[package]\nname = \"second\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    );
+    client.write("second/src/main.rs", "fn main() {}\n");
+    let (building, go) = (client.dir.join("building"), client.dir.join("go"));
+    client.serve_with(&format!(
+        "case \"$*\" in *remote-build*) touch '{1}'; tries=0\n\
+         while [ ! -e '{2}' ] && [ $tries -lt 200 ]; do sleep 0.1; tries=$((tries + 1)); done;; esac\n\
+         cd '{0}' && HOME='{0}' exec sh -c \"$*\"",
+        client.server_home().display(),
+        building.display(),
+        go.display()
+    ));
+    let start = |folder: &str| {
+        client
+            .speedup()
+            .current_dir(client.root().join(folder))
+            .args(["build", "--remote", HOST])
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut first = start("");
+    while !building.exists() {
+        assert!(first.try_wait().unwrap().is_none(), "the first build ended");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let sent = client.commands();
+    let mut second = start("second");
+    let mut log = std::io::BufReader::new(second.stderr.take().unwrap());
+    let mut text = String::new();
+    log.read_line(&mut text).unwrap();
+    let sent_meanwhile = client.commands();
+    fs::write(go, "").unwrap();
+    log.read_to_string(&mut text).unwrap();
+    assert!(first.wait_with_output().unwrap().status.success());
+    assert!(second.wait().unwrap().success(), "{text}");
+    assert!(text.contains("waiting"), "{text}");
+    assert_eq!(sent_meanwhile, sent);
 }

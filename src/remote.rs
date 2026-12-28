@@ -6,6 +6,8 @@ use crate::cli::LinkAt;
 use crate::project::{canonical, cargo, output, stdout};
 use anyhow::{Context, Result, bail};
 use serde_json::Value as Json;
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -38,7 +40,7 @@ const UNSUPPORTED: [&str; 7] = [
 const SSH_FAILED: i32 = 255;
 /// A shell exits with this when there is no such program.
 const NOT_FOUND: i32 = 127;
-/// How much of a hash names a project: enough to tell projects apart.
+/// How much of a hash names a project or a host: enough to tell them apart.
 const HASH_DIGITS: usize = 16;
 
 #[derive(Debug)]
@@ -102,11 +104,17 @@ pub fn run(remote: &Remote, args: &[String]) -> Result<i32> {
     refuse_unsupported(remote, args)?;
     let checkout = Checkout::find()?;
     let rust = Rust::find()?;
+    warn_about_unsent_settings(&checkout);
 
     let local_dir = checkout.target_dir.join("cargo-speedup-remote");
     create_target_dir(&checkout.target_dir)?;
     fs::create_dir_all(&local_dir)?;
-    let _lock = lock(&local_dir.join("lock"))?;
+    fs::create_dir_all(&checkout.state_dir)?;
+    // The first is for the folder on the server, which workspaces of one
+    // checkout share. The second is for the target folder, which checkouts may
+    // share. Always in this order, or two builds could wait for each other.
+    let _checkout_lock = lock(&checkout.state_dir.join("lock"))?;
+    let _target_lock = lock(&local_dir.join("lock"))?;
 
     let mut server = Server {
         host: &remote.host,
@@ -156,28 +164,73 @@ fn refuse_unsupported(remote: &Remote, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Says which settings of this machine the other one does not get.
+fn warn_about_unsent_settings(checkout: &Checkout) {
+    let set = std::env::vars_os().filter(|(_, value)| !value.is_empty());
+    let mut settings = unsent_variables(set.map(|(name, _)| name));
+    if checkout.ignores_lock_file {
+        settings.push(
+            "Cargo.lock, which Git ignores (the build machine picks its own dependency versions)"
+                .to_string(),
+        );
+    }
+    if !settings.is_empty() {
+        eprintln!(
+            "warning: not sent to the build machine: {}",
+            settings.join(", ")
+        );
+    }
+}
+
+/// The variables among `names` that change what Cargo builds.
+fn unsent_variables(names: impl Iterator<Item = OsString>) -> Vec<String> {
+    let changes_the_build = |name: &String| {
+        name == "RUSTFLAGS"
+            || name == "CARGO_ENCODED_RUSTFLAGS"
+            || name.starts_with("CARGO_PROFILE_")
+    };
+    let names = names.filter_map(|name| name.into_string().ok());
+    let mut found: Vec<_> = names.filter(changes_the_build).collect();
+    found.sort();
+    found
+}
+
 /// The Git working tree that the command runs in.
 struct Checkout {
     root: PathBuf,
     /// Where the command runs, relative to `root`.
     cwd: String,
     target_dir: PathBuf,
+    /// Our folder in Git's own one, which belongs to just this working tree.
+    state_dir: PathBuf,
+    ignores_lock_file: bool,
 }
 
 impl Checkout {
     fn find() -> Result<Self> {
         // Only Git knows which files are private to this machine.
-        let found =
-            stdout(Command::new("git").args(["rev-parse", "--show-toplevel", "--show-prefix"]))
-                .context("a remote build needs a Git repository")?;
+        let found = stdout(Command::new("git").args([
+            "rev-parse",
+            "--absolute-git-dir",
+            "--show-toplevel",
+            "--show-prefix",
+        ]))
+        .context("a remote build needs a Git repository")?;
         let mut lines = found.lines();
+        let git_dir = Path::new(lines.next().context("no Git folder")?);
         let root = canonical(Path::new(lines.next().context("no top level")?))?;
         let cwd = lines.next().unwrap_or_default().to_string();
         refuse_inner_repositories(&root)?;
         let metadata = stdout(cargo().args(["metadata", "--format-version=1", "--no-deps"]))?;
         let metadata: Json = serde_json::from_str(&metadata)?;
         let target_dir = metadata["target_directory"].as_str();
+        let workspace = metadata["workspace_root"].as_str();
+        let lock_file = Path::new(workspace.context("no workspace root")?).join("Cargo.lock");
+        let mut check_ignore = Command::new("git");
+        check_ignore.args(["check-ignore", "-q"]).arg(&lock_file);
         Ok(Self {
+            state_dir: git_dir.join("cargo-speedup"),
+            ignores_lock_file: lock_file.is_file() && output(&mut check_ignore).is_ok(),
             root,
             cwd,
             target_dir: target_dir.context("no target directory")?.into(),
@@ -186,8 +239,16 @@ impl Checkout {
 
     /// Relative to the home folder, which is where SSH starts.
     fn dir_on_server(&self) -> String {
-        let hash = blake3::hash(self.root.as_os_str().as_encoded_bytes()).to_string();
-        format!(".cache/cargo-speedup/{}", &hash[..HASH_DIGITS])
+        let hash = short_hash(self.root.as_os_str().as_encoded_bytes());
+        format!(".cache/cargo-speedup/{hash}")
+    }
+
+    /// The files that are sent, relative to `root`.
+    fn sent(&self) -> Result<Names> {
+        let known = git(&self.root, &["-co", "--exclude-standard", "-z"])?;
+        // Git still knows a file that was deleted since the last commit.
+        let deleted = git(&self.root, &["-d", "-z"])?;
+        Ok(&names(&known) - &names(&deleted))
     }
 
     /// The rsync patterns for everything that must stay on this machine.
@@ -207,6 +268,38 @@ impl Checkout {
         }
         Ok(patterns)
     }
+}
+
+fn short_hash(name: &[u8]) -> String {
+    let hash = blake3::hash(name).to_string();
+    hash[..HASH_DIGITS].to_string()
+}
+
+/// Names of files as Git gives them: not always UTF-8.
+type Names = BTreeSet<Vec<u8>>;
+
+fn names(list: &[u8]) -> Names {
+    entries(list).map(<[u8]>::to_vec).collect()
+}
+
+/// Reads a list of `write_names`; without the file it is empty.
+fn read_names(file: &Path) -> Result<Names> {
+    if !file.exists() {
+        return Ok(Names::new());
+    }
+    Ok(names(&fs::read(file)?))
+}
+
+fn write_names(file: &Path, names: &Names) -> Result<()> {
+    let mut list = Vec::new();
+    for name in names {
+        list.extend(name);
+        list.push(0);
+    }
+    // A list that is cut off would forget files.
+    let part = file.with_extension("part");
+    fs::write(&part, list)?;
+    fs::rename(part, file).with_context(|| file.display().to_string())
 }
 
 /// Runs `git ls-files`, for the paths below `root`.
@@ -273,7 +366,7 @@ fn create_target_dir(dir: &Path) -> Result<()> {
     Ok(fs::write(dir.join("CACHEDIR.TAG"), mark)?)
 }
 
-/// Waits until no other remote build uses this target folder.
+/// Waits until no other remote build holds this file.
 fn lock(file: &Path) -> Result<File> {
     let lock = File::create(file).with_context(|| file.display().to_string())?;
     if lock.try_lock().is_err() {
@@ -330,10 +423,24 @@ impl Server<'_> {
     /// Makes the source there the same as here.
     fn send(&self, checkout: &Checkout, exclude_list: &Path) -> Result<()> {
         let source = format!("{}/src", self.dir);
-        let made = self.ssh(&format!("mkdir -p {}", shell_quote(&source)))?;
+        let make = format!("mkdir -p {}", shell_quote(&source));
+        let made = self.ssh(&make, Stdio::null())?;
         if !made.status.success() {
             bail!("could not create {source} on {}", self.host);
         }
+
+        // What the last complete run sent, and what may be there as well since
+        // a later run that was cut off.
+        let name = format!("sent-{}", short_hash(self.host.as_bytes()));
+        let complete = checkout.state_dir.join(name);
+        let pending = complete.with_extension("pending");
+        let is_first = !complete.exists();
+        let before = &read_names(&complete)? | &read_names(&pending)?;
+        let now = checkout.sent()?;
+        write_names(&pending, &(&before | &now))?;
+        // Deleted here, or ignored by Git since then.
+        self.forget(&(&before - &now), &complete.with_extension("gone"))?;
+
         fs::write(exclude_list, checkout.excluded()?)?;
         let mut from = checkout.root.clone().into_os_string();
         from.push("/");
@@ -341,12 +448,30 @@ impl Server<'_> {
         // Without `-t`: Cargo there compares times with those of its last
         // build, so a file that changed must be new by that machine's clock.
         rsync
-            .args(["-rlpz", "--checksum", "--delete"])
+            .args(["-rlpz", "--checksum"])
             .args(["--exclude", "/.git", "--exclude-from"])
             .arg(exclude_list)
             .arg(from)
             .arg(format!("{}:{source}/", self.host));
-        run_rsync(rsync)
+        if is_first {
+            // Nothing is known yet about what is there. Later this would also
+            // delete what build scripts write into the source.
+            rsync.arg("--delete");
+        }
+        self.run_rsync(rsync)?;
+        write_names(&complete, &now)?;
+        Ok(fs::remove_file(pending)?)
+    }
+
+    /// Removes files from the source there. `list` is where to note them down.
+    fn forget(&self, gone: &Names, list: &Path) -> Result<()> {
+        if gone.is_empty() {
+            return Ok(());
+        }
+        write_names(list, gone)?;
+        let names = File::open(list)?;
+        self.speedup(&["remote-forget", "--dir", &self.dir], names.into())?;
+        Ok(fs::remove_file(list)?)
     }
 
     /// Finds a Rust there that is the same as ours, and says if the machine
@@ -378,26 +503,30 @@ impl Server<'_> {
         if found["has_cc"] != true {
             bail!(
                 "{host} has no C compiler: build scripts and proc macros need `cc` there. \
-                 On Debian and Ubuntu it is in the package `gcc`"
+                 To install it on Debian or Ubuntu, for example:\n  \
+                 ssh -t {host} sudo apt install build-essential"
             );
         }
         Ok(found["host"] == target.as_str())
     }
 
     fn check(&self, target: &str) -> Result<Json> {
-        let answer = self.speedup(&[
+        let command = [
             "remote-check",
             "--dir",
             &self.dir,
             "--cwd",
             self.cwd,
             target,
-        ])?;
+        ];
+        let answer = self.speedup(&command, Stdio::null())?;
         let (ours, theirs) = (env!("CARGO_PKG_VERSION"), &answer["version"]);
         if theirs != ours {
             bail!(
-                "{} has cargo-speedup {theirs}, but this is {ours}; both must be the same",
-                self.host
+                "{} has cargo-speedup {theirs}, but this is {ours}; both must be the same. \
+                 To install it:\n  {}",
+                self.host,
+                self.install_speedup()
             );
         }
         Ok(answer)
@@ -421,11 +550,21 @@ impl Server<'_> {
             "--",
         ];
         command.extend(args.iter().map(String::as_str));
-        self.speedup(&command)
+        self.speedup(&command, Stdio::null())
+    }
+
+    /// The command that installs our own version there.
+    fn install_speedup(&self) -> String {
+        format!(
+            "ssh {} cargo install --locked --git {} --tag v{}",
+            self.host,
+            env!("CARGO_PKG_REPOSITORY"),
+            env!("CARGO_PKG_VERSION")
+        )
     }
 
     /// Runs `cargo-speedup` there and reads the last line that it prints.
-    fn speedup(&self, args: &[&str]) -> Result<Json> {
+    fn speedup(&self, args: &[&str], stdin: Stdio) -> Result<Json> {
         // `env`, as not every login shell knows `NAME=value command`.
         let mut command = r#"env PATH="$HOME/.cargo/bin:$PATH" RUSTUP_AUTO_INSTALL=0"#.to_string();
         if let Some(toolchain) = &self.toolchain {
@@ -435,13 +574,19 @@ impl Server<'_> {
         for arg in args {
             command += &format!(" {}", shell_quote(arg));
         }
-        let done = self.ssh(&command)?;
+        let done = self.ssh(&command, stdin)?;
         let (host, version) = (self.host, env!("CARGO_PKG_VERSION"));
         if done.status.code() == Some(NOT_FOUND) {
-            bail!("cargo-speedup is not installed on {host}; it needs version {version}");
+            bail!(
+                "cargo-speedup is not installed on {host}. To install it:\n  {}",
+                self.install_speedup()
+            );
         }
         if !done.status.success() {
-            bail!("cargo-speedup failed on {host}; it needs version {version} there");
+            bail!(
+                "cargo-speedup failed on {host}. If it is not version {version}, install that:\n  {}",
+                self.install_speedup()
+            );
         }
         let printed = String::from_utf8(done.stdout)?;
         let answer = printed.lines().last().unwrap_or_default();
@@ -449,11 +594,11 @@ impl Server<'_> {
     }
 
     /// Runs a command there. Quote what comes from the user with `shell_quote`.
-    fn ssh(&self, command: &str) -> Result<Output> {
+    fn ssh(&self, command: &str, stdin: Stdio) -> Result<Output> {
         let done = Command::new("ssh")
             .args(SSH_OPTIONS)
             .args([self.host, command])
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stderr(Stdio::inherit())
             .output()
             .context("ssh")?;
@@ -484,7 +629,7 @@ impl Server<'_> {
             .args(["-rlptz", "--delete"])
             .arg(format!("{}:{}/capture/", self.host, self.dir))
             .arg(to);
-        run_rsync(rsync)
+        self.run_rsync(rsync)
     }
 
     /// Gets a finished file; `file` is relative to the project folder.
@@ -500,21 +645,25 @@ impl Server<'_> {
             .args(["-rlptz", "--checksum"])
             .arg(format!("{}:{}/{file}", self.host, self.dir))
             .arg(to);
-        run_rsync(rsync)
+        self.run_rsync(rsync)
     }
-}
 
-fn run_rsync(mut rsync: Command) -> Result<()> {
-    // openrsync may talk on stdout, which belongs to the user's program.
-    let done = rsync
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .context("rsync")?;
-    if !done.status.success() {
-        bail!("rsync failed; it must be installed on both machines");
+    fn run_rsync(&self, mut rsync: Command) -> Result<()> {
+        // openrsync may talk on stdout, which belongs to the user's program.
+        let done = rsync
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()
+            .context("could not run rsync here; to install it: sudo apt install rsync")?;
+        if !done.status.success() {
+            bail!(
+                "rsync failed. If {0} does not have it, on Debian or Ubuntu for example:\n  \
+                 ssh -t {0} sudo apt install rsync",
+                self.host
+            );
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Puts what was built into the target folder. Returns the exit code.
@@ -623,6 +772,25 @@ mod tests {
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
         assert_eq!(shell_quote("$(x)"), "'$(x)'");
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn settings_that_are_not_sent_are_named() {
+        let set = [
+            "PATH",
+            "RUSTFLAGS",
+            "CARGO_PROFILE_DEV_DEBUG",
+            "CARGO_HOME",
+            "CARGO_ENCODED_RUSTFLAGS",
+        ];
+        assert_eq!(
+            unsent_variables(set.map(OsString::from).into_iter()),
+            [
+                "CARGO_ENCODED_RUSTFLAGS",
+                "CARGO_PROFILE_DEV_DEBUG",
+                "RUSTFLAGS"
+            ]
+        );
     }
 
     #[test]

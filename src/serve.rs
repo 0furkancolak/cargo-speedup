@@ -7,6 +7,8 @@ use crate::{build, capture, wrapper};
 use anyhow::{Context, Result};
 use serde_json::{Value as Json, json};
 use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -69,6 +71,48 @@ pub fn build(request: &RemoteBuild) -> Result<()> {
     let answer = json!({"code": code, "made": made(&messages, &dir)?});
     println!("{answer}");
     Ok(())
+}
+
+/// Removes files that the client no longer sends from the source. Their names
+/// come on stdin, relative to the source, with a zero byte after each.
+pub fn forget(dir: &Path) -> Result<()> {
+    let source = canonical(&dir.join("src")).with_context(|| dir.display().to_string())?;
+    let mut names = Vec::new();
+    std::io::stdin().read_to_end(&mut names)?;
+    for name in names.split(|byte| *byte == 0).filter(|n| !n.is_empty()) {
+        let file = source.join(path_from(name));
+        let Some(folder) = file.parent() else {
+            continue;
+        };
+        // A symlink or `..` on the way could lead out of the source.
+        let is_inside = folder.starts_with(&source)
+            && canonical(folder).is_ok_and(|real| real.as_os_str() == folder.as_os_str());
+        let is_file = fs::symlink_metadata(&file).is_ok_and(|f| !f.is_dir());
+        if !is_inside || !is_file {
+            continue;
+        }
+        fs::remove_file(&file).with_context(|| file.display().to_string())?;
+        // An empty folder can still match a pattern in `workspace.members`.
+        let above = folder.ancestors().take_while(|f| *f != source);
+        for folder in above {
+            if fs::remove_dir(folder).is_err() {
+                break; // not empty
+            }
+        }
+    }
+    println!("{}", json!({}));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn path_from(name: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(name).into()
+}
+
+#[cfg(not(unix))]
+fn path_from(name: &[u8]) -> PathBuf {
+    String::from_utf8_lossy(name).into_owned().into()
 }
 
 /// Goes to `cwd` in the project's source, so that its own toolchain file and Cargo

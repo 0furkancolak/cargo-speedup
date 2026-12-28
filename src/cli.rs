@@ -86,6 +86,10 @@ pub enum Action {
         target: String,
     },
     RemoteBuild(RemoteBuild),
+    /// Reads the names of the files on stdin.
+    RemoteForget {
+        dir: PathBuf,
+    },
 }
 
 /// Where the programs of a remote build are linked, as the client sees it.
@@ -154,6 +158,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Action> {
     }
     if args.next_if(|a| a == "remote-build").is_some() {
         return remote_build(args);
+    }
+    if args.next_if(|a| a == "remote-forget").is_some() {
+        let dir = args.next_if(|a| a == "--dir").and_then(|_| args.next());
+        return Ok(Action::RemoteForget {
+            dir: dir.context("`remote-forget` needs --dir")?.into(),
+        });
     }
     while let Some(arg) = args.next() {
         let (name, mut inline) = match arg.split_once('=') {
@@ -325,6 +335,7 @@ mod tests {
             "apply x",
             "-- --release",
             "remote-check x",
+            "remote-forget d",
             "remote-check --dir d",
             "remote-check --dir d t u",
             "remote-build --dir d --target t --link here",
