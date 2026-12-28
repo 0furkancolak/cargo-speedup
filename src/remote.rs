@@ -3,12 +3,13 @@
 
 use crate::capture::{self, Linked};
 use crate::cli::LinkAt;
-use crate::project::{canonical, cargo, output, stdout};
+use crate::project::{canonical, cargo, output, path_from, stdout};
 use anyhow::{Context, Result, bail};
 use serde_json::Value as Json;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -38,7 +39,7 @@ const UNSUPPORTED: [&str; 7] = [
 
 /// `ssh` exits with this when it, and not the command, failed.
 const SSH_FAILED: i32 = 255;
-/// A shell exits with this when there is no such program.
+/// A shell exits with this when there is no such program, and rsync passes it on.
 const NOT_FOUND: i32 = 127;
 /// How much of a hash names a project or a host: enough to tell them apart.
 const HASH_DIGITS: usize = 16;
@@ -242,32 +243,75 @@ impl Checkout {
         let hash = short_hash(self.root.as_os_str().as_encoded_bytes());
         format!(".cache/cargo-speedup/{hash}")
     }
+}
 
-    /// The files that are sent, relative to `root`.
-    fn sent(&self) -> Result<Names> {
-        let known = git(&self.root, &["-co", "--exclude-standard", "-z"])?;
-        // Git still knows a file that was deleted since the last commit.
-        let deleted = git(&self.root, &["-d", "-z"])?;
-        Ok(&names(&known) - &names(&deleted))
-    }
+/// What must stay on this machine: the one source for the list that rsync gets
+/// and for our own list of what is sent.
+struct Excluded {
+    /// Relative to the checkout. A `/` at the end means just a folder.
+    paths: Names,
+}
 
-    /// The rsync patterns for everything that must stay on this machine.
-    fn excluded(&self) -> Result<Vec<u8>> {
-        // Git never lists its own folders, not even one in a subfolder.
-        let mut patterns = b".git\n".to_vec();
-        // The user may not have told Git to ignore this one.
-        if let Ok(target) = canonical(&self.target_dir)?.strip_prefix(&self.root) {
-            patterns.extend(exclude_pattern(target.as_os_str().as_encoded_bytes()));
-        }
+impl Excluded {
+    fn find(checkout: &Checkout) -> Result<Self> {
         let ignored = git(
-            &self.root,
+            &checkout.root,
             &["-oi", "--exclude-standard", "--directory", "-z"],
         )?;
-        for path in entries(&ignored) {
+        let mut paths = names(&ignored);
+        // The user may not have told Git to ignore this one.
+        if let Ok(target) = canonical(&checkout.target_dir)?.strip_prefix(&checkout.root) {
+            paths.insert(target.as_os_str().as_encoded_bytes().to_vec());
+        }
+        Ok(Self { paths })
+    }
+
+    fn patterns(&self) -> Vec<u8> {
+        // Git never lists its own folders, not even one in a subfolder.
+        let mut patterns = b".git\n".to_vec();
+        for path in &self.paths {
             patterns.extend(exclude_pattern(path));
         }
-        Ok(patterns)
+        patterns
     }
+
+    fn contains(&self, path: &[u8], is_folder: bool) -> bool {
+        let name = path.rsplit(|byte| *byte == b'/').next();
+        name == Some(b".git")
+            || self.paths.contains(path)
+            || is_folder && self.paths.contains(&[path, b"/"].concat())
+    }
+}
+
+/// The files and symlinks that are sent, relative to `root`, with their names
+/// as they are on disk: Git may know a file by another one, or know one that
+/// is not here.
+fn files_below(root: &Path, excluded: &Excluded) -> Result<Names> {
+    let mut files = Names::new();
+    let mut folders = vec![Vec::new()];
+    while let Some(folder) = folders.pop() {
+        let folder_on_disk = root.join(path_from(&folder));
+        let entries =
+            fs::read_dir(&folder_on_disk).with_context(|| folder_on_disk.display().to_string())?;
+        for entry in entries {
+            let entry = entry?;
+            let mut path = folder.clone();
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend(entry.file_name().as_encoded_bytes());
+            let is_folder = entry.file_type()?.is_dir();
+            if excluded.contains(&path, is_folder) {
+                continue;
+            }
+            if is_folder {
+                folders.push(path);
+            } else {
+                files.insert(path);
+            }
+        }
+    }
+    Ok(files)
 }
 
 fn short_hash(name: &[u8]) -> String {
@@ -275,7 +319,7 @@ fn short_hash(name: &[u8]) -> String {
     hash[..HASH_DIGITS].to_string()
 }
 
-/// Names of files as Git gives them: not always UTF-8.
+/// Names of files, which are not always UTF-8.
 type Names = BTreeSet<Vec<u8>>;
 
 fn names(list: &[u8]) -> Names {
@@ -434,21 +478,26 @@ impl Server<'_> {
         let name = format!("sent-{}", short_hash(self.host.as_bytes()));
         let complete = checkout.state_dir.join(name);
         let pending = complete.with_extension("pending");
-        let is_first = !complete.exists();
-        let before = &read_names(&complete)? | &read_names(&pending)?;
-        let now = checkout.sent()?;
+        let last_sent = read_names(&complete)?;
+        // An empty list tells as little as none.
+        let is_first = last_sent.is_empty();
+        let before = &last_sent | &read_names(&pending)?;
+        let excluded = Excluded::find(checkout)?;
+        let now = files_below(&checkout.root, &excluded)?;
         write_names(&pending, &(&before | &now))?;
-        // Deleted here, or ignored by Git since then.
+        // Not on disk here any more, or ignored by Git since then.
         self.forget(&(&before - &now), &complete.with_extension("gone"))?;
 
-        fs::write(exclude_list, checkout.excluded()?)?;
+        fs::write(exclude_list, excluded.patterns())?;
         let mut from = checkout.root.clone().into_os_string();
         from.push("/");
         let mut rsync = self.rsync();
         // Without `-t`: Cargo there compares times with those of its last
         // build, so a file that changed must be new by that machine's clock.
+        // With `--force`, a folder that is in the way of a file goes, even with
+        // files in it that a build script wrote there.
         rsync
-            .args(["-rlpz", "--checksum"])
+            .args(["-rlpz", "--checksum", "--force"])
             .args(["--exclude", "/.git", "--exclude-from"])
             .arg(exclude_list)
             .arg(from)
@@ -650,17 +699,23 @@ impl Server<'_> {
 
     fn run_rsync(&self, mut rsync: Command) -> Result<()> {
         // openrsync may talk on stdout, which belongs to the user's program.
-        let done = rsync
-            .stdin(Stdio::null())
-            .stderr(Stdio::inherit())
-            .output()
-            .context("could not run rsync here; to install it: sudo apt install rsync")?;
-        if !done.status.success() {
+        let done = rsync.stdin(Stdio::null()).stderr(Stdio::inherit()).output();
+        let done = match done {
+            Err(e) if e.kind() == ErrorKind::NotFound => bail!(
+                "rsync is not installed on this machine. \
+                 To install it on Debian or Ubuntu, for example:\n  sudo apt install rsync"
+            ),
+            done => done.context("rsync")?,
+        };
+        if done.status.code() == Some(NOT_FOUND) {
             bail!(
-                "rsync failed. If {0} does not have it, on Debian or Ubuntu for example:\n  \
+                "rsync is not installed on {0}. To install it on Debian or Ubuntu, for example:\n  \
                  ssh -t {0} sudo apt install rsync",
                 self.host
             );
+        }
+        if !done.status.success() {
+            bail!("rsync failed ({})", done.status);
         }
         Ok(())
     }
@@ -791,6 +846,58 @@ mod tests {
                 "RUSTFLAGS"
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_are_listed_as_they_are_on_disk() {
+        let root = std::env::temp_dir().join(format!("speedup-walk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |file: &str| {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        };
+        let git = |args: &[&str]| {
+            output(Command::new("git").current_dir(&root).args(args)).unwrap();
+        };
+        for file in ["a/gen.rs", "a/absent.rs", "a/late.log", "real/x", "out/x"] {
+            write(file);
+        }
+        git(&["init", "-q"]);
+        git(&["add", "a", "real"]);
+        fs::write(root.join(".gitignore"), "*.log\n/private/\n").unwrap();
+        for file in ["private/key", "real/some.log", "new"] {
+            write(file);
+        }
+        fs::rename(root.join("a/gen.rs"), root.join("a/Gen.rs")).unwrap();
+        // Not on disk, though Git still expects it.
+        git(&["update-index", "--skip-worktree", "a/absent.rs"]);
+        fs::remove_file(root.join("a/absent.rs")).unwrap();
+        std::os::unix::fs::symlink("real", root.join("link")).unwrap();
+
+        let checkout = Checkout {
+            root: canonical(&root).unwrap(),
+            cwd: String::new(),
+            target_dir: root.join("out"),
+            state_dir: PathBuf::new(),
+            ignores_lock_file: false,
+        };
+        let excluded = Excluded::find(&checkout).unwrap();
+        let files = files_below(&checkout.root, &excluded).unwrap();
+        let files: Vec<_> = files.iter().map(|f| String::from_utf8_lossy(f)).collect();
+        // Git does not ignore a file that it tracks, like `a/late.log`.
+        let expected = [
+            ".gitignore",
+            "a/Gen.rs",
+            "a/late.log",
+            "link",
+            "new",
+            "real/x",
+        ];
+        assert_eq!(files, expected);
+        assert!(excluded.contains(b"any/.git", true));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

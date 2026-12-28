@@ -2,7 +2,7 @@
 //! over SSH and reads the last line of stdout; people read stderr.
 
 use crate::cli::{LinkAt, RemoteBuild};
-use crate::project::{canonical, stdout};
+use crate::project::{canonical, path_from, stdout};
 use crate::{build, capture, wrapper};
 use anyhow::{Context, Result};
 use serde_json::{Value as Json, json};
@@ -102,17 +102,6 @@ pub fn forget(dir: &Path) -> Result<()> {
     }
     println!("{}", json!({}));
     Ok(())
-}
-
-#[cfg(unix)]
-fn path_from(name: &[u8]) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
-    std::ffi::OsStr::from_bytes(name).into()
-}
-
-#[cfg(not(unix))]
-fn path_from(name: &[u8]) -> PathBuf {
-    String::from_utf8_lossy(name).into_owned().into()
 }
 
 /// Goes to `cwd` in the project's source, so that its own toolchain file and Cargo

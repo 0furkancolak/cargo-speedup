@@ -740,6 +740,10 @@ fn a_server_that_cannot_build_is_reported() {
     write_script(&client.dir.join("bin/rsync"), "exit 12\n");
     let built = client.remote(&["build"]);
     assert_eq!(built.code, Some(1), "{}", built.log);
+    assert!(!built.log.contains("apt install"), "{}", built.log);
+    write_script(&client.dir.join("bin/rsync"), "exit 127\n");
+    let built = client.remote(&["build"]);
+    assert_eq!(built.code, Some(1), "{}", built.log);
     assert!(built.log.contains("apt install rsync"), "{}", built.log);
 }
 
@@ -918,4 +922,72 @@ fn two_workspaces_of_one_checkout_do_not_build_at_once() {
     assert!(second.wait().unwrap().success(), "{text}");
     assert!(text.contains("waiting"), "{text}");
     assert_eq!(sent_meanwhile, sent);
+}
+
+#[test]
+fn a_file_outside_a_sparse_checkout_is_removed_from_the_server() {
+    let client = Client::new("sparse");
+    client.write("low/src/gen.rs", "pub const N: u32 = 1;\n");
+    client.write(
+        "low/src/lib.rs",
+        "mod gen;\npub fn low() -> u32 { gen::N }\n",
+    );
+    client.git(&["add", "."]);
+    let commit = ["commit", "-q", "-m", "a"];
+    let author = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+    client.git(&[&author[..], &commit].concat());
+    client.build(&[]);
+    client.git(&["sparse-checkout", "set", "--no-cone", "/*", "!gen.rs"]);
+    assert!(!client.root().join("low/src/gen.rs").exists());
+
+    let built = client.remote(&["build"]);
+    assert_eq!(built.code, Some(101), "{}", built.log);
+    assert!(built.log.contains("gen.rs"), "{}", built.log);
+}
+
+#[test]
+fn a_folder_can_become_a_file() {
+    let client = Client::new("folder");
+    client.write("data/x", "");
+    client.git(&["add", "."]);
+    client.build(&[]);
+    let source = client.server_source();
+    fs::write(source.join("data/made"), "by a build script").unwrap();
+
+    fs::remove_dir_all(client.root().join("data")).unwrap();
+    client.write("data", "a file");
+    client.build(&[]);
+    assert_eq!(fs::read_to_string(source.join("data")).unwrap(), "a file");
+}
+
+#[test]
+fn a_folder_can_become_a_symlink() {
+    let client = Client::new("symlink");
+    client.write("list/x", "");
+    client.write("other_list/x", "");
+    client.git(&["add", "."]);
+    client.build(&[]);
+    let source = client.server_source();
+
+    fs::remove_dir_all(client.root().join("list")).unwrap();
+    std::os::unix::fs::symlink("other_list", client.root().join("list")).unwrap();
+    client.build(&[]);
+    assert!(source.join("list").is_symlink());
+    assert!(source.join("other_list/x").is_file());
+}
+
+#[test]
+fn an_empty_list_of_sent_files_starts_over() {
+    let client = Client::new("empty-list");
+    client.write("low/src/old.rs", "");
+    client.build(&[]);
+    let state = client.root().join(".git/cargo-speedup");
+    let files = fs::read_dir(state).unwrap().map(|f| f.unwrap().path());
+    let lists: Vec<_> = files.filter(|f| !f.ends_with("lock")).collect();
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    fs::write(&lists[0], "").unwrap();
+
+    fs::remove_file(client.root().join("low/src/old.rs")).unwrap();
+    client.build(&[]);
+    assert!(!client.server_source().join("low/src/old.rs").exists());
 }

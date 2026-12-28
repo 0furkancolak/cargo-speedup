@@ -51,6 +51,18 @@ pub(crate) fn output(cmd: &mut Command) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// The path that these bytes name on Unix.
+#[cfg(unix)]
+pub(crate) fn path_from(name: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(name).into()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn path_from(name: &[u8]) -> PathBuf {
+    String::from_utf8_lossy(name).into_owned().into()
+}
+
 impl Project {
     pub fn find(edit: Option<&Path>) -> Result<Self> {
         let cwd = canonical(&std::env::current_dir()?)?;
