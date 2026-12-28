@@ -884,7 +884,8 @@ impl Server<'_> {
         // Not on disk here any more, or ignored by Git since then.
         self.forget(&(&before - &now), &complete.with_extension("gone"))?;
 
-        // Not below the target folder, where a build that runs there makes nothing.
+        // Not below the target folder: `--run-there` leaves no build files in the
+        // local one.
         let exclude_list = checkout.state_dir.join("exclude");
         fs::write(&exclude_list, excluded.patterns())?;
         let mut from = checkout.root.clone().into_os_string();
@@ -933,11 +934,10 @@ impl Server<'_> {
             found = self.check(&rust.host)?;
         }
         if !rust.is_same_as(&found) {
-            let host = self.host;
-            let add = extra_target.map_or(String::new(), |target| format!(" -t {target}"));
             bail!(
-                "{host} does not have the same Rust, {release}. To install it:\n  \
-                 ssh {host} rustup toolchain install {release} --profile minimal{add}"
+                "{} does not have the same Rust, {release}. To install it:\n  {}",
+                self.host,
+                self.install_rust(release, extra_target)
             );
         }
         Ok(found)
@@ -954,15 +954,21 @@ impl Server<'_> {
                 shell_quote(&format!("{}/src/{}", self.dir, self.cwd))
             );
             let fix = match self.toolchain {
-                Some(_) => format!(
-                    "ssh {host} rustup toolchain install {release} --profile minimal -t {target}"
-                ),
+                Some(_) => self.install_rust(release, Some(target)),
                 None => format!("ssh {host} {}", shell_quote(&add)),
             };
             bail!("{host} cannot build for {target} yet. To install what is missing:\n  {fix}");
         }
         self.require_c_compiler(&found)?;
         Ok(found["host"] == target.as_str())
+    }
+
+    /// The command that installs our Rust there. `extra_target` is what it
+    /// needs besides its own platform.
+    fn install_rust(&self, release: &str, extra_target: Option<&str>) -> String {
+        let add = extra_target.map_or(String::new(), |target| format!(" -t {target}"));
+        let host = self.host;
+        format!("ssh {host} rustup toolchain install {release} --profile minimal{add}")
     }
 
     fn require_c_compiler(&self, found: &Json) -> Result<()> {
@@ -1095,14 +1101,16 @@ impl Server<'_> {
         }
         let status = ssh.args([self.host, &command]).status().context("ssh")?;
         let code = status.code();
+        // `ssh` also returns this when a signal, like the one of Ctrl-C, ends
+        // the command there. The steps before have reached the machine.
         if code == Some(SSH_FAILED) {
-            return Err(self.cannot_reach());
+            eprintln!(
+                "cargo-speedup: the program on {} was stopped or exited with {SSH_FAILED}, \
+                 or the SSH connection was lost",
+                self.host
+            );
         }
         Ok(code.unwrap_or(1))
-    }
-
-    fn cannot_reach(&self) -> anyhow::Error {
-        anyhow!("the SSH connection to {} failed", self.host)
     }
 
     /// Runs a command there. Quote what comes from the user with `shell_quote`.
@@ -1115,7 +1123,7 @@ impl Server<'_> {
             .output()
             .context("ssh")?;
         if done.status.code() == Some(SSH_FAILED) {
-            return Err(self.cannot_reach());
+            bail!("the SSH connection to {} failed", self.host);
         }
         Ok(done)
     }

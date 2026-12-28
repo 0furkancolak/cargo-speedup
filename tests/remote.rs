@@ -633,6 +633,14 @@ fn unreachable_server_does_not_build_locally() {
     assert!(built.log.contains(HOST), "{}", built.log);
     assert!(!client.root().join("target").join(&client.target).exists());
     assert!(!client.root().join("target/debug").exists());
+
+    let ran = client.remote(&["run", "--run-there", "-p", "app"]);
+    assert_eq!(ran.code, Some(1), "{}", ran.log);
+    assert!(
+        ran.log.contains("connection to builder failed"),
+        "{}",
+        ran.log
+    );
 }
 
 #[test]
@@ -829,6 +837,23 @@ fn run_there_runs_on_the_server() {
             .is_file()
     );
     assert!(!source.with_file_name("target").exists());
+}
+
+/// `ssh` also returns 255 when a signal, like the one of Ctrl-C, ends the
+/// command there.
+#[test]
+fn a_program_that_ends_with_255_there_is_not_a_failed_connection() {
+    let client = Client::new("exit-255");
+    client.write(
+        "app/src/main.rs",
+        "fn main() { std::process::exit(255); }\n",
+    );
+    let ran = client.remote(&["run", "--run-there", "-p", "app"]);
+    assert_eq!(ran.code, Some(255), "{}", ran.log);
+    let both = "the program on builder was stopped or exited with 255, \
+                or the SSH connection was lost";
+    assert!(ran.log.contains(both), "{}", ran.log);
+    assert!(!ran.log.contains("failed"), "{}", ran.log);
 }
 
 #[test]
