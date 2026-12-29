@@ -104,10 +104,14 @@ pub fn take_options(
     env_host: Option<String>,
 ) -> Result<(Option<Remote>, Vec<String>)> {
     let (mut host, mut link_at, mut run_there) = (env_host, None, false);
-    let mut rest = Vec::new();
+    let is_run = args.first().is_some_and(|command| command == "run");
+    let mut rest: Vec<String> = Vec::new();
     let mut args = args.iter().cloned();
     while let Some(arg) = args.next() {
-        if arg == "--" {
+        // Cargo reads no options after the first argument of the program.
+        let starts_program_args =
+            is_run && !is_option(&arg) && rest.last().is_some_and(|before| !needs_value(before));
+        if arg == "--" || starts_program_args {
             rest.push(arg);
             rest.extend(args);
             break;
@@ -163,6 +167,13 @@ struct CargoOption {
     value: Option<String>,
 }
 
+impl CargoOption {
+    /// If its value is the next argument.
+    fn needs_value(&self) -> bool {
+        self.value.is_none() && WITH_VALUE.contains(&self.name.as_str())
+    }
+}
+
 impl CommandLine {
     fn parse(args: &[String]) -> Result<Self> {
         let (command, rest) = args.split_first().context("no Cargo command")?;
@@ -176,7 +187,7 @@ impl CommandLine {
                 program_args.extend(rest);
                 break;
             }
-            if !arg.starts_with('-') || arg == "-" {
+            if !is_option(&arg) {
                 program_args.push(arg);
                 if is_run {
                     // Cargo reads no options after the first argument of the program.
@@ -188,8 +199,7 @@ impl CommandLine {
             options.extend(read_options(&arg));
             args_of_build.push(arg);
             if let Some(last) = options.last_mut()
-                && last.value.is_none()
-                && WITH_VALUE.contains(&last.name.as_str())
+                && last.needs_value()
             {
                 last.value = rest.next();
                 args_of_build.extend(last.value.clone());
@@ -255,6 +265,15 @@ impl CommandLine {
         };
         wanted.into_iter().map(find).collect()
     }
+}
+
+fn is_option(arg: &str) -> bool {
+    arg.starts_with('-') && arg != "-"
+}
+
+/// If the argument after `arg` is the value of an option in it.
+fn needs_value(arg: &str) -> bool {
+    is_option(arg) && read_options(arg).last().is_some_and(|o| o.needs_value())
 }
 
 /// The options in one argument, which may be short ones in a row, like `-qp app`.
@@ -1280,6 +1299,27 @@ mod tests {
         let (remote, rest) = take(after, None).unwrap();
         assert!(remote.is_none());
         assert_eq!(rest, after);
+    }
+
+    #[test]
+    fn options_after_the_first_argument_of_a_program_are_its_own() {
+        for local in [
+            "run foo --link x",
+            "run foo --remote y --run-there",
+            "run - --remote y",
+            "run -p app -qF x --bin=a foo --link x",
+        ] {
+            let (remote, rest) = take(local, None).unwrap();
+            assert!(remote.is_none(), "{local}");
+            assert_eq!(rest, local);
+        }
+        let (remote, rest) = take("run -p app --remote a foo --remote b", None).unwrap();
+        assert_eq!(remote.unwrap().host, "a");
+        assert_eq!(rest, "run -p app foo --remote b");
+        // Cargo reads options after the name of a test.
+        let (remote, rest) = take("test name --remote a", None).unwrap();
+        assert_eq!(remote.unwrap().host, "a");
+        assert_eq!(rest, "test name");
     }
 
     #[test]
