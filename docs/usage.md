@@ -80,6 +80,118 @@ To answer whether other crates can see a change, the tool parses the old and the
 - In theory, a trait that comes in through a private `use` can change the meaning of a method call in a visible generic body. The tool does not notice this.
 - It cannot be used together with `RUSTC_WORKSPACE_WRAPPER`. If you alternate with plain `cargo build`, workspace crates are compiled twice.
 
+## Building on another machine
+
+Another machine compiles, and this one links and runs. The other machine is called the server here:
+
+```bash
+cargo speedup run --remote myserver
+```
+
+`myserver` is a name from your `~/.ssh/config`. `build`, `check`, `run` and `test` work. Crates that an edit cannot affect are skipped on the server too, and `--explain` shows them.
+
+It takes the compile load off your machine. It is faster only when the server is clearly faster than your machine, or when your machine is busy. [The numbers](#results-of-remote-builds) show a case in which building locally is faster.
+
+```mermaid
+flowchart TD
+    A[Changed files go to the server] --> B[The server compiles]
+    B --> C{Which option?}
+    C -- "--link here" --> D[This machine fetches the compiled code and links]
+    C -- "--link there" --> E[The server links, this machine fetches the program]
+    C -- "--run-there" --> F[The server links and runs]
+    D --> G[Programs and tests run on this machine]
+    E --> G
+```
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--remote <host>` | Compiles on this server. `--remote=` with nothing after it builds locally | The variable `CARGO_SPEEDUP_REMOTE`, if it is set |
+| `--link here` | The server compiles, and this machine links with its own `cc` | When the two machines have different platforms |
+| `--link there` | The server links as well, and the finished program is fetched | When both machines have the same platform |
+| `--run-there` | For `run` and `test`: programs and tests are built for the server and run there. Nothing is fetched. Cannot be combined with `--link` | Off |
+
+The options go before a `--`. Finished programs are in `target/<platform>/debug/`, for example `target/aarch64-apple-darwin/debug/`.
+
+### What is needed
+
+Both machines run Linux or macOS.
+
+- **Server:** SSH access with a key, `rsync`, a C compiler (`cc`), cargo-speedup in the same version, the same Rust release, and the target of your machine (`rustup target add`). With `--run-there` the target is not needed.
+- **This machine:** `ssh`, `rsync`, `git` and, for linking, `cc`. On a Mac, `cc` comes with the Xcode command line tools.
+
+The tool installs nothing on the server. If something is missing, it stops and prints the command that installs it. An old version of rustup may install by itself the toolchain that a project names.
+
+### SSH
+
+The tool calls `ssh` and uses your `~/.ssh/config`. It opens no port and no tunnel of its own. The connection is ready when `ssh myserver` works without a question. Some examples:
+
+```text
+# Tailscale: the name of the machine in your tailnet
+Host myserver
+    HostName buildbox
+    User me
+
+# WireGuard: the address of the machine in the tunnel
+Host myserver
+    HostName 10.0.0.2
+    User me
+
+# Cloudflare Tunnel: needs cloudflared on this machine
+Host myserver
+    HostName ssh.example.com
+    User me
+    ProxyCommand cloudflared access ssh --hostname %h
+```
+
+### Trust
+
+The server runs the build scripts and proc macros of your project, and what it sends back is linked and run on your machine. Use only a server that you trust as much as your own machine.
+
+### C code and Zig
+
+When a Linux server builds for a Mac, crates with C code need [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) and [Zig](https://ziglang.org/download/) on the server. Projects without C code need neither. Zig must be on the `PATH` that a command over SSH gets, which is often shorter than the one in a terminal. `~/.cargo/bin` is always searched.
+
+`--link there` needs both as well, with or without C code, whenever the platforms differ. It then works only for macOS programs.
+
+Frameworks and Apple's own libraries need Apple's SDK, which only a Mac has. Programs that use them are linked on the Mac, which is the default. C code that includes headers of the SDK, such as those of a framework, must be built on a Mac.
+
+### What is sent
+
+The files of the Git checkout go to `~/.cache/cargo-speedup/` on the server, without `.git`, the target folder and what Git ignores. New files that Git does not know yet are sent too. The folder on the server can be deleted at any time when no build is running. The next build is then a full one.
+
+- If Git ignores `Cargo.lock`, it is not sent, and the server picks its own versions of the dependencies. The tool warns about this.
+- A build script that asks Git gets no answer. `--version` of ripgrep, for example, then lacks the commit.
+- Submodules and other repositories inside the checkout are refused with a message.
+- Everything that the build needs must be in the checkout. The server downloads crates from the registry itself.
+
+### Limits of remote builds
+
+- Only stable Rust and the dev profile. Options such as `--release`, `--profile` and `--target` are refused.
+- `RUSTFLAGS` and `CARGO_PROFILE_*` of this machine are not passed on, and the tool warns when they are set. Cargo settings outside the checkout, such as `~/.cargo/config.toml`, are not passed on either.
+- `env!("CARGO_MANIFEST_DIR")` and `env!("CARGO_BIN_EXE_...")` name folders of the server in the finished program. Tests that use them to find files work with `--run-there`.
+- Doc tests do not run. Tests of a proc macro run only when both machines have the same platform. With `--run-there` both run.
+- `--quiet` does not reach the test programs. `cargo speedup test -- --quiet` does.
+- For shared libraries that the project builds itself, no search path is set.
+- With `--run-there`, Ctrl-C in a terminal stops the program on the server too. When input or output is redirected, the program may keep running there.
+- With `--run-there`, a program that exits with 255 looks like a lost connection, because `ssh` uses the same code. The message names both.
+- On a Linux server, rustc may warn that it cannot find `xcrun` when it builds for a Mac. The warning is harmless.
+- The [limits of skipping](#limits-of-skipping) apply here too.
+
+### Results of remote builds
+
+ripgrep 15.1.0, dev profile, Rust 1.101, measured on 29 December 2026 with one run each. The Mac has an Apple M4. The server has an Intel Xeon X3440 at 2.53 GHz with 8 threads and is reached over SSH through a home internet connection. The crates were already downloaded. The times are for the whole command, including sending and fetching:
+
+| | First build | Edit in `core` | Edit in `globset` | Edit in `grep-cli` |
+|---|---|---|---|---|
+| Mac, `cargo build` | 13.4 s | 0.8 s | 1.3 s | 1.0 s |
+| Mac, `cargo speedup build` | 10.0 s | 0.8 s | 0.9 s | 1.1 s |
+| Remote, linked on the Mac | 33.2 s | 3.6 s | 3.4 s | 3.3 s |
+| Remote, `--link there` | 24.6 s | 5.6 s | 4.5 s | 4.1 s |
+
+**Here the Mac alone is faster**, for the first build and after every edit. What the server saves is the compile load on the Mac.
+
+The programs printed the same as the local build in five searches, except for the commit in `--version`. A small project and one with `ring`, which contains C code, printed the same too.
+
 ## Trying settings
 
 It tries settings one by one, measures them, and suggests only those that help.
@@ -156,13 +268,14 @@ Linux with 4 cores, Rust 1.97, `mold` 2.30. The times are from the final check, 
 cargo test
 ```
 
-Runs all tests and takes about a minute. The network is needed only if the dependencies have not been downloaded yet.
+Runs all tests and takes a minute or two. The network is needed only if the dependencies have not been downloaded yet.
 
 | File | Tests | What they check |
 |---|---|---|
-| `src/*.rs` | 27 unit tests | The table below |
+| `src/*.rs` | 45 unit tests | The table below |
 | `tests/build.rs` | 6 end-to-end tests | A program built with `cargo speedup build` prints the same as one built with `cargo build` |
 | `tests/end_to_end.rs` | 3 end-to-end tests | Trying settings leaves the project files alone, `apply`, and undoing it |
+| `tests/remote.rs` | 47 end-to-end tests | A remote build makes the same program as a local one, and what is missing on the server is reported. Linux and macOS only, 7 of them only on macOS |
 
 The unit tests:
 
@@ -173,7 +286,10 @@ The unit tests:
 | `settings` | 5 | Comments and formatting survive when `Cargo.toml` is written |
 | `rlib` | 2 | Changing the metadata in libraries made by rustc |
 | `build`, `cli` | 5 | Options and the output of `--explain` |
-| `wrapper`, `project` | 2 | Backing off when compiler settings are not safe, and choosing the file to edit |
+| `wrapper`, `project` | 4 | Backing off when compiler settings are not safe, making a full build after all, choosing the file to edit, and quoting for a shell |
+| `remote` | 8 | Options of a remote build, reading the Cargo command, and which files are sent |
+| `capture` | 6 | Recording a link step and repeating it on another machine |
+| `serve` | 2 | The Cargo command on the server and its settings |
 
 `tests/build.rs` builds a small workspace, including a proc macro, with both tools and tries the following:
 
@@ -182,6 +298,8 @@ The unit tests:
 - compile errors and their fixes, and showing warnings again
 - a full build by itself after an instance of generic code disappears
 - the `check` and `test` commands, with incremental compilation on and off
+
+`tests/remote.rs` needs no server: a small script takes the place of `ssh` and runs the commands in another home folder. For the tests with C code, another script takes the place of `cargo-zigbuild`.
 
 CI runs these on every push on Linux, macOS and Windows, and on Linux also with the oldest supported version (Rust 1.89). Then it runs `./demo.sh`, which fails if the two programs print something different.
 

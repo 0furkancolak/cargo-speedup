@@ -34,6 +34,7 @@ Cargo Speedup compares the old and the new source. If no other crate can see the
 - **Full builds when in doubt.** Everything it cannot judge counts as visible, and the dependent crates are compiled.
 - **It measures settings.** `cargo speedup` tries debug information, linkers and more on a copy of your project.
 - **No lucky numbers.** The best combination is measured a second time. If the gain does not repeat, nothing is suggested.
+- **Another machine can compile.** With `--remote`, a server that you reach over SSH compiles, and your machine links and runs.
 - **Your files stay as they are.** Settings are written only when you run `cargo speedup apply`.
 
 ## Results
@@ -96,6 +97,23 @@ cargo speedup apply             # write the measured settings to your project
 
 To see it at work without a project of your own, run `./demo.sh` in a copy of this repository. It creates a small workspace, makes four builds with both commands and compares the programs.
 
+## Building on another machine
+
+```sh
+cargo speedup run --remote myserver   # a name from ~/.ssh/config
+```
+
+The server compiles, and your machine links and runs the program. This works for `build`, `check`, `run` and `test`, between Linux and macOS machines. With `--run-there`, programs and tests run on the server too.
+
+It takes the compile load off your machine. It is faster only when the server is clearly faster than your machine, or when your machine is busy. With ripgrep, an Apple M4 and an older 8-thread server, the Mac alone was faster: 10.0 s instead of 33.2 s for the first build, and about 1 s instead of 3.4 s after an edit.
+
+The server needs SSH access with a key, `rsync`, a C compiler, the same Rust release and the same version of cargo-speedup. The tool installs nothing there. If something is missing, it prints the command that installs it.
+
+> [!WARNING]
+> The server runs your build scripts and proc macros, and what it sends back runs on your machine. Use only a server that you trust as much as your own machine.
+
+The [usage page](docs/usage.md#building-on-another-machine) has the options, examples for Tailscale, WireGuard and Cloudflare Tunnel, and all measurements.
+
 ## Limits
 
 - Use plain `cargo build` for releases and in CI.
@@ -104,13 +122,14 @@ To see it at work without a project of your own, run `./demo.sh` in a copy of th
 - It works fully only for crates with `opt-level = 0`, and it does not touch dependencies outside the workspace.
 - If a proc macro uses the edited crate, the crates that use the macro may be compiled again. On macOS and Windows this always happens.
 - It cannot be combined with `RUSTC_WORKSPACE_WRAPPER`. If you alternate with plain `cargo build`, workspace crates are compiled twice.
-- The times above are from Linux.
+- Remote builds work only with stable Rust and the dev profile. Files that Git ignores are not sent, and Git submodules are not supported. Doc tests run only with `--run-there`. If a Linux server builds for a Mac, crates with C code need Zig there. More in the [limits of remote builds](docs/usage.md#limits-of-remote-builds).
+- The times under [Results](#results) are from Linux.
 
 The [full list](docs/usage.md#limits-of-skipping) has the details, and measuring has [limits of its own](docs/usage.md#limits-of-measuring).
 
 ## Documentation
 
-- [Usage](docs/usage.md): how it decides, all options and settings, how it measures, tests and benchmarks.
+- [Usage](docs/usage.md): how it decides, building on another machine, all options and settings, how it measures, tests and benchmarks.
 - [Changelog](CHANGELOG.md)
 - [Security policy](SECURITY.md)
 

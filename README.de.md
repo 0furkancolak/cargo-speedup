@@ -34,6 +34,7 @@ Cargo Speedup vergleicht den alten und den neuen Quellcode. Kann keine andere Cr
 - **Im Zweifel vollständig.** Was sich nicht beurteilen lässt, gilt als sichtbar, und die abhängigen Crates werden kompiliert.
 - **Es misst Einstellungen.** `cargo speedup` probiert Debug-Informationen, Linker und mehr an einer Kopie Ihres Projekts aus.
 - **Keine Zufallstreffer.** Die beste Kombination wird ein zweites Mal gemessen. Wiederholt sich der Gewinn nicht, wird nichts empfohlen.
+- **Ein anderer Rechner kann kompilieren.** Mit `--remote` kompiliert ein Server, den Sie über SSH erreichen, und Ihr Rechner linkt und startet das Programm.
 - **Ihre Dateien bleiben unverändert.** Einstellungen werden erst mit `cargo speedup apply` geschrieben.
 
 ## Ergebnisse
@@ -96,6 +97,23 @@ cargo speedup apply             # die gemessenen Einstellungen ins Projekt schre
 
 Ohne eigenes Projekt können Sie `./demo.sh` in einer Kopie dieses Repositorys starten. Das Skript legt einen kleinen Workspace an, baut ihn viermal mit beiden Befehlen und vergleicht die Programme.
 
+## Auf einem anderen Rechner bauen
+
+```sh
+cargo speedup run --remote myserver   # ein Name aus ~/.ssh/config
+```
+
+Der Server kompiliert, Ihr Rechner linkt und startet das Programm. Das geht mit `build`, `check`, `run` und `test` zwischen Rechnern mit Linux und macOS. Mit `--run-there` laufen auch Programme und Tests auf dem Server.
+
+Das nimmt Ihrem Rechner die Last des Kompilierens ab. Schneller ist es nur, wenn der Server deutlich schneller ist als Ihr Rechner oder Ihr Rechner gerade ausgelastet ist. Mit ripgrep, einem Apple M4 und einem älteren Server mit 8 Threads war der Mac allein schneller: 10,0 s statt 33,2 s beim ersten Build und etwa 1 s statt 3,4 s nach einer Änderung.
+
+Der Server braucht einen SSH-Zugang mit Schlüssel, `rsync`, einen C-Compiler, dieselbe Rust-Version und dieselbe Version von cargo-speedup. Das Programm installiert dort nichts. Fehlt etwas, nennt es den Befehl, der es installiert.
+
+> [!WARNING]
+> Der Server führt Ihre Build-Skripte und Proc-Macros aus, und was er zurückschickt, läuft auf Ihrem Rechner. Verwenden Sie nur einen Server, dem Sie so sehr vertrauen wie Ihrem eigenen Rechner.
+
+Die Optionen, Beispiele für Tailscale, WireGuard und Cloudflare Tunnel und alle Messwerte stehen in der [englischen Referenz](docs/usage.md#building-on-another-machine).
+
 ## Grenzen
 
 - Für Releases und in der CI ist das normale `cargo build` richtig.
@@ -104,13 +122,14 @@ Ohne eigenes Projekt können Sie `./demo.sh` in einer Kopie dieses Repositorys s
 - Vollständig arbeitet es nur bei Crates mit `opt-level = 0`. Abhängigkeiten außerhalb des Workspace bleiben unberührt.
 - Nutzt ein Proc-Macro die geänderte Crate, werden die Crates mit diesem Makro möglicherweise neu kompiliert. Unter macOS und Windows geschieht das immer.
 - Es lässt sich nicht mit `RUSTC_WORKSPACE_WRAPPER` kombinieren. Im Wechsel mit dem normalen `cargo build` werden Workspace-Crates doppelt kompiliert.
-- Die Zeiten oben stammen von Linux.
+- Builds auf einem anderen Rechner gehen nur mit stabilem Rust und dem Dev-Profil. Von Git ignorierte Dateien werden nicht gesendet, Git-Submodule nicht unterstützt. Doc-Tests laufen nur mit `--run-there`. Baut ein Linux-Server für einen Mac, brauchen Crates mit C-Code dort Zig. Mehr dazu in den [Grenzen dieser Builds](docs/usage.md#limits-of-remote-builds).
+- Die Zeiten unter [Ergebnisse](#ergebnisse) stammen von Linux.
 
 Einzelheiten stehen in der [vollständigen Liste](docs/usage.md#limits-of-skipping). Auch das Messen hat [eigene Grenzen](docs/usage.md#limits-of-measuring).
 
 ## Dokumentation
 
-- [Referenz auf Englisch](docs/usage.md): wie entschieden wird, alle Optionen und Einstellungen, das Messverfahren, Tests und Benchmarks. Eine deutsche Fassung gibt es nicht.
+- [Referenz auf Englisch](docs/usage.md): wie entschieden wird, Bauen auf einem anderen Rechner, alle Optionen und Einstellungen, das Messverfahren, Tests und Benchmarks. Eine deutsche Fassung gibt es nicht.
 - [Änderungen](CHANGELOG.md) (Englisch)
 - [Sicherheit](SECURITY.md) (Englisch)
 

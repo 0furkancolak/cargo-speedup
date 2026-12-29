@@ -80,6 +80,118 @@ flowchart TD
 - Private bir `use` ile gelen trait, adı da geçiyorsa, görünür generic bir gövdedeki metot çağrısının anlamını kuramsal olarak değiştirebilir. Araç bunu fark etmez.
 - `RUSTC_WORKSPACE_WRAPPER` ile birlikte kullanılamaz. Normal `cargo build` ile dönüşümlü kullanınca workspace crate'leri iki kez derlenir.
 
+## Başka bir makinede derlemek
+
+Başka bir makine derler, bu makine linkler ve çalıştırır. Öbür makineye burada sunucu denir:
+
+```bash
+cargo speedup run --remote myserver
+```
+
+`myserver`, `~/.ssh/config` dosyanızdaki bir addır. `build`, `check`, `run` ve `test` çalışır. Düzenlemenin etkileyemeyeceği crate'ler sunucuda da atlanır, `--explain` bunları gösterir.
+
+Derleme yükünü makinenizden alır. Yalnızca sunucu makinenizden belirgin biçimde hızlıysa ya da makineniz meşgulse daha hızlıdır. [Ölçümlerde](#uzak-derlemenin-sonuçları) yerel derlemenin daha hızlı olduğu bir örnek görülebilir.
+
+```mermaid
+flowchart TD
+    A[Değişen dosyalar sunucuya gider] --> B[Sunucu derler]
+    B --> C{Hangi seçenek?}
+    C -- "--link here" --> D[Bu makine derlenen kodu alır ve linkler]
+    C -- "--link there" --> E[Sunucu linkler, bu makine programı alır]
+    C -- "--run-there" --> F[Sunucu linkler ve çalıştırır]
+    D --> G[Programlar ve testler bu makinede çalışır]
+    E --> G
+```
+
+| Seçenek | Anlamı | Varsayılan |
+|---|---|---|
+| `--remote <host>` | Bu sunucuda derler. Arkası boş bırakılan `--remote=` yerelde derler | Ayarlıysa `CARGO_SPEEDUP_REMOTE` değişkeni |
+| `--link here` | Sunucu derler, bu makine kendi `cc`'siyle linkler | İki makinenin platformu farklıysa |
+| `--link there` | Linklemeyi de sunucu yapar, bitmiş program alınır | İki makinenin platformu aynıysa |
+| `--run-there` | `run` ve `test` için: programlar ve testler sunucu için derlenir ve orada çalışır. Hiçbir şey geri alınmaz. `--link` ile birlikte kullanılamaz | Kapalı |
+
+Seçenekler `--` işaretinden önce yazılır. Bitmiş programlar `target/<platform>/debug/` klasöründedir, örneğin `target/aarch64-apple-darwin/debug/`.
+
+### Gerekenler
+
+İki makinede de Linux veya macOS çalışır.
+
+- **Sunucu:** anahtarla SSH erişimi, `rsync`, bir C derleyicisi (`cc`), cargo-speedup'ın aynı sürümü, aynı Rust sürümü ve makinenizin hedefi (`rustup target add`). `--run-there` ile hedef gerekmez.
+- **Bu makine:** `ssh`, `rsync`, `git` ve linklemek için `cc`. Mac'te `cc`, Xcode komut satırı araçlarıyla gelir.
+
+Araç sunucuya hiçbir şey kurmaz. Bir şey eksikse durur ve onu kuran komutu yazar. Eski bir rustup sürümü, projenin adını verdiği toolchain'i kendiliğinden kurabilir.
+
+### SSH
+
+Araç `ssh` komutunu çağırır ve `~/.ssh/config` dosyanızı kullanır. Kendisi port veya tünel açmaz. `ssh myserver` soru sormadan bağlanıyorsa bağlantı hazırdır. Birkaç örnek:
+
+```text
+# Tailscale: makinenin tailnet'teki adı
+Host myserver
+    HostName buildbox
+    User me
+
+# WireGuard: makinenin tüneldeki adresi
+Host myserver
+    HostName 10.0.0.2
+    User me
+
+# Cloudflare Tunnel: bu makinede cloudflared gerekir
+Host myserver
+    HostName ssh.example.com
+    User me
+    ProxyCommand cloudflared access ssh --hostname %h
+```
+
+### Güven
+
+Sunucu projenizin build script'lerini ve proc macro'larını çalıştırır, geri gönderdikleri de makinenizde linklenir ve çalışır. Yalnızca kendi makineniz kadar güvendiğiniz bir sunucu kullanılmalıdır.
+
+### C kodu ve Zig
+
+Linux sunucu Mac için derlerken, C kodu içeren crate'ler sunucuda [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) ve [Zig](https://ziglang.org/download/) ister. C kodu olmayan projelerde ikisi de gerekmez. Zig, SSH üzerinden çalışan bir komutun gördüğü `PATH` içinde olmalıdır. Bu, çoğu zaman terminaldekinden kısadır. `~/.cargo/bin` her zaman aranır.
+
+`--link there` de platformlar farklıysa, C kodu olsun olmasın, ikisini birden ister. Bu durumda yalnızca macOS programları için çalışır.
+
+Framework'ler ve Apple'ın kendi kitaplıkları Apple'ın SDK'sını ister, o da yalnızca Mac'te vardır. Bunları kullanan programlar Mac'te linklenir, varsayılan da budur. SDK'daki başlık dosyalarını, örneğin bir framework'ünkileri kullanan C kodu Mac'te derlenmelidir.
+
+### Neler gönderilir?
+
+Git çalışma kopyasındaki dosyalar sunucuda `~/.cache/cargo-speedup/` altına gider. `.git`, target klasörü ve Git'in yok saydıkları gönderilmez. Git'in henüz tanımadığı yeni dosyalar da gönderilir. Sunucudaki klasör, derleme sürmüyorken istendiği zaman silinebilir. Sonraki derleme o zaman tam derleme olur.
+
+- Git `Cargo.lock` dosyasını yok sayıyorsa dosya gönderilmez ve sunucu bağımlılık sürümlerini kendisi seçer. Araç bunu uyarı olarak yazar.
+- Git'e soru soran bir build script yanıt alamaz. Örneğin ripgrep'in `--version` çıktısında commit yer almaz.
+- Alt modüller ve çalışma kopyasının içindeki başka repolar bir mesajla reddedilir.
+- Derlemenin istediği her şey çalışma kopyasında olmalıdır. Sunucu, crate'leri registry'den kendisi indirir.
+
+### Uzak derlemenin sınırları
+
+- Yalnızca kararlı Rust ve dev profili. `--release`, `--profile` ve `--target` gibi seçenekler reddedilir.
+- Bu makinedeki `RUSTFLAGS` ve `CARGO_PROFILE_*` aktarılmaz, ayarlıysa araç uyarır. Çalışma kopyasının dışındaki Cargo ayarları da (örneğin `~/.cargo/config.toml`) aktarılmaz.
+- `env!("CARGO_MANIFEST_DIR")` ve `env!("CARGO_BIN_EXE_...")`, bitmiş programda sunucunun klasörlerini gösterir. Dosyaları bunlarla bulan testler `--run-there` ile çalışır.
+- Doc testleri çalışmaz. Bir proc macro'nun testleri yalnızca iki makinenin platformu aynıysa çalışır. `--run-there` ile ikisi de çalışır.
+- `--quiet` test programlarına ulaşmaz. `cargo speedup test -- --quiet` ulaşır.
+- Projenin kendi derlediği paylaşımlı kitaplıklar için arama yolu ayarlanmaz.
+- `--run-there` ile terminalde Ctrl-C, sunucudaki programı da durdurur. Girdi veya çıktı yönlendirilmişse program orada çalışmayı sürdürebilir.
+- `--run-there` ile 255 koduyla çıkan bir program kopmuş bağlantı gibi görünür, çünkü `ssh` de aynı kodu kullanır. Mesaj iki olasılığı da yazar.
+- Linux sunucuda rustc, Mac için derlerken `xcrun` komutunu bulamadığını yazabilir. Bu uyarı zararsızdır.
+- [Atlamanın sınırları](#atlamanın-sınırları) burada da geçerlidir.
+
+### Uzak derlemenin sonuçları
+
+ripgrep 15.1.0, dev profili, Rust 1.101, 29 Aralık 2026'da birer kez ölçüldü. Mac'te Apple M4 var. Sunucuda 2,53 GHz hızında, 8 iş parçacıklı bir Intel Xeon X3440 var, sunucuya ev internetinden SSH ile bağlanıldı. Crate'ler önceden indirilmişti. Süreler, gönderme ve alma dahil bütün komutundur:
+
+| | İlk derleme | `core` düzenlemesi | `globset` düzenlemesi | `grep-cli` düzenlemesi |
+|---|---|---|---|---|
+| Mac, `cargo build` | 13,4 sn | 0,8 sn | 1,3 sn | 1,0 sn |
+| Mac, `cargo speedup build` | 10,0 sn | 0,8 sn | 0,9 sn | 1,1 sn |
+| Uzak, Mac'te linklenen | 33,2 sn | 3,6 sn | 3,4 sn | 3,3 sn |
+| Uzak, `--link there` | 24,6 sn | 5,6 sn | 4,5 sn | 4,1 sn |
+
+**Burada tek başına Mac daha hızlıdır**, hem ilk derlemede hem her düzenlemeden sonra. Sunucunun kazandırdığı, Mac'in üzerinden kalkan derleme yüküdür.
+
+Programlar beş aramada yerel derlemeyle aynı çıktıyı verdi, yalnızca `--version` içindeki commit farklıydı. Küçük bir projenin ve C kodu içeren `ring` kullanan bir projenin çıktısı da aynıydı.
+
 ## Ayarları denemek
 
 Ayarları tek tek dener, ölçer ve yalnızca işe yarayanları önerir.
@@ -156,13 +268,14 @@ Sık kullanılan seçenekler (`cargo speedup --help` hepsini gösterir):
 cargo test
 ```
 
-Bütün testleri çalıştırır ve yaklaşık bir dakika sürer. Ağ erişimi yalnızca bağımlılıklar indirilmemişse gerekir.
+Bütün testleri çalıştırır ve bir iki dakika sürer. Ağ erişimi yalnızca bağımlılıklar indirilmemişse gerekir.
 
 | Dosya | Test | Neyi doğrular |
 |---|---|---|
-| `src/*.rs` | 27 birim testi | Aşağıdaki tablo |
+| `src/*.rs` | 45 birim testi | Aşağıdaki tablo |
 | `tests/build.rs` | 6 uçtan uca test | `cargo speedup build` ile derlenen programın `cargo build` ile aynı çıktıyı vermesi |
 | `tests/end_to_end.rs` | 3 uçtan uca test | Ayar denemesinin proje dosyalarına dokunmaması, `apply`, geri alma |
+| `tests/remote.rs` | 47 uçtan uca test | Uzak derlemenin yerel derlemeyle aynı programı üretmesi, sunucudaki eksiklerin bildirilmesi. Yalnızca Linux ve macOS'ta, 7'si yalnızca macOS'ta |
 
 Birim testleri:
 
@@ -173,7 +286,10 @@ Birim testleri:
 | `settings` | 5 | `Cargo.toml` yazarken yorumların ve biçimin korunması |
 | `rlib` | 2 | rustc'nin ürettiği kitaplıklarda metadata değiştirme |
 | `build`, `cli` | 5 | Seçenekler ve `--explain` çıktısı |
-| `wrapper`, `project` | 2 | Güvenli olmayan derleyici ayarlarında geri durma, düzenlenecek dosyanın seçimi |
+| `wrapper`, `project` | 4 | Güvenli olmayan derleyici ayarlarında geri durma, gerektiğinde tam derlemeye dönme, düzenlenecek dosyanın seçimi, kabuk için tırnaklama |
+| `remote` | 8 | Uzak derlemenin seçenekleri, Cargo komutunun okunması, hangi dosyaların gönderildiği |
+| `capture` | 6 | Link adımının kaydedilmesi ve başka bir makinede yinelenmesi |
+| `serve` | 2 | Sunucudaki Cargo komutu ve ayarları |
 
 `tests/build.rs` küçük bir workspace'i (proc macro dahil) iki araçla da derler ve şunları dener:
 
@@ -182,6 +298,8 @@ Birim testleri:
 - derleme hataları ve düzeltilmeleri, uyarıların tekrar gösterilmesi
 - ortadan kalkan generic kod örneğinden sonra kendiliğinden tam derleme
 - `check` ve `test` komutları, incremental derleme açıkken ve kapalıyken
+
+`tests/remote.rs` sunucu istemez: küçük bir betik `ssh`'in yerine geçer ve komutları başka bir ev klasöründe çalıştırır. C kodlu testlerde başka bir betik `cargo-zigbuild`'in yerine geçer.
 
 CI bunları her push'ta Linux, macOS ve Windows'ta, ayrıca Linux'ta desteklenen en eski sürümle (Rust 1.89) çalıştırır. Ardından `./demo.sh` koşar ve iki programın çıktısı farklıysa hata verir.
 
