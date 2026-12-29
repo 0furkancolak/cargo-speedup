@@ -58,10 +58,19 @@ pub fn build(request: &RemoteBuild) -> Result<()> {
             target_dir.clone().into(),
         ),
     ];
+    let zig_dir = dir.join("zig");
     match request.link_at {
-        LinkAt::Here => env.extend(capture_env(&request.target, &target_dir, &capture_dir)?),
+        LinkAt::Here => {
+            env.extend(capture_env(&request.target, &target_dir, &capture_dir)?);
+            if zig::arch(&request.target).is_ok() && request.target != own_platform()? {
+                // The machine may have another C compiler for the Mac.
+                let is_unset = |(name, _): &(String, OsString)| std::env::var_os(name).is_none();
+                let tools = zig::c_tools(&request.target, &zig_dir)?;
+                env.extend(tools.into_iter().filter(is_unset));
+            }
+        }
         LinkAt::There if request.target != own_platform()? => {
-            env.extend(zig::env(&request.target, &dir.join("zig"))?);
+            env.extend(zig::env(&request.target, &zig_dir)?);
         }
         LinkAt::There => {}
     }

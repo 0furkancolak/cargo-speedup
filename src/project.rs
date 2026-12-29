@@ -51,6 +51,11 @@ pub(crate) fn output(cmd: &mut Command) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// Makes one word of `arg` for a shell.
+pub(crate) fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', r"'\''"))
+}
+
 /// The path that these bytes name on Unix.
 #[cfg(unix)]
 pub(crate) fn path_from(name: &[u8]) -> PathBuf {
@@ -221,6 +226,14 @@ fn crate_roots(meta: &Json, root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quotes_arguments_for_a_shell() {
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(shell_quote("$(x)"), "'$(x)'");
+        assert_eq!(shell_quote(""), "''");
+    }
 
     #[test]
     fn ranks_by_change_count_and_ignores_rare_files() {

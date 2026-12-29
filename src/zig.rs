@@ -1,8 +1,7 @@
-//! Links programs for macOS on a build machine that is not a Mac, with Zig
-//! through `cargo-zigbuild`.
+//! Compiles C code and links programs for macOS on a build machine that is not
+//! a Mac, with Zig through `cargo-zigbuild`.
 
-use crate::project::stdout;
-use crate::remote::shell_quote;
+use crate::project::{shell_quote, stdout};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::fs;
@@ -17,7 +16,7 @@ const C_COMPILER: &str = "cc";
 const CXX_COMPILER: &str = "c++";
 const ARCHIVER: &str = "ar";
 
-/// How Zig complains about what only Apple's SDK has.
+/// How Zig complains about what may be in Apple's SDK.
 const NOT_IN_ZIG: [&str; 2] = [
     "unable to find system framework",
     "unable to find dynamic system library",
@@ -47,24 +46,26 @@ fn zig(tool: &str) -> Command {
     zig
 }
 
-/// Variables that make Cargo and build scripts use Zig for `target`, and just
-/// for that. Writes the programs that they name into `dir`.
+/// Variables that make build scripts compile C code for `target` with Zig, and
+/// just for that. Writes the programs that they name into `dir`.
+pub fn c_tools(target: &str, dir: &Path) -> Result<Vec<(String, OsString)>> {
+    fs::create_dir_all(dir)?;
+    let name = target.replace('-', "_");
+    let mut env = Vec::new();
+    for (variable, tool) in [("CC", C_COMPILER), ("CXX", CXX_COMPILER), ("AR", ARCHIVER)] {
+        let script = write_script(target, tool, dir)?;
+        env.push((format!("{variable}_{name}"), script.into()));
+    }
+    Ok(env)
+}
+
+/// Like `c_tools`, and makes Cargo link programs for `target` with Zig too.
 pub fn env(target: &str, dir: &Path) -> Result<Vec<(String, OsString)>> {
     arch(target)?;
-    fs::create_dir_all(dir)?;
-    let c_compiler = write_script(target, C_COMPILER, dir)?;
-    let cxx_compiler = write_script(target, CXX_COMPILER, dir)?;
-    let archiver = write_script(target, ARCHIVER, dir)?;
-    let name = target.replace('-', "_");
-    let mut env = vec![
-        (
-            format!("CARGO_TARGET_{}_LINKER", name.to_uppercase()),
-            c_compiler.clone().into(),
-        ),
-        (format!("CC_{name}"), c_compiler.into()),
-        (format!("CXX_{name}"), cxx_compiler.into()),
-        (format!("AR_{name}"), archiver.into()),
-    ];
+    let mut env = c_tools(target, dir)?;
+    let name = target.replace('-', "_").to_uppercase();
+    let linker = dir.join(C_COMPILER);
+    env.push((format!("CARGO_TARGET_{name}_LINKER"), linker.into()));
     for profile in ["DEV", "RELEASE"] {
         // Otherwise rustc runs `dsymutil`, which only a Mac has.
         env.push((
@@ -110,19 +111,33 @@ fn run(args: &[OsString]) -> Result<i32> {
     let tool = tool.to_str().context("odd tool")?;
     let mut zig = zig(tool);
     if tool != ARCHIVER {
-        zig.args(["-target", &zig_target(target)?]);
+        // Zig checks for undefined behavior unless told otherwise, with calls
+        // to its own runtime that the Mac's linker does not find.
+        zig.args(["-target", &zig_target(target)?, "-fno-sanitize=undefined"]);
     }
     let done = zig
         .args(args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .output()
-        .context("cargo-zigbuild")?;
-    std::io::stderr().write_all(&done.stderr)?;
-    if !done.status.success() && needs_apple_sdk(&String::from_utf8_lossy(&done.stderr)) {
+        .output();
+    if let Ok(done) = &done {
+        std::io::stderr().write_all(&done.stderr)?;
+    }
+    let has_worked = done.as_ref().is_ok_and(|d| d.status.success());
+    if !has_worked && !is_installed() {
+        bail!(
+            "C code for macOS needs cargo-zigbuild and Zig on the build machine. \
+             To install cargo-zigbuild there:\n  \
+             cargo install --locked cargo-zigbuild\n\
+             Zig must be on the PATH there. To get it: https://ziglang.org/download/"
+        );
+    }
+    let done = done.context("cargo-zigbuild")?;
+    if !has_worked && may_need_apple_sdk(&String::from_utf8_lossy(&done.stderr)) {
+        // A build script may link as well, also in a build without `--link there`.
         eprintln!(
-            "cargo-speedup: this needs Apple's SDK, which the build machine does not have. \
-             Leave out `--link there`, so that the Mac links."
+            "cargo-speedup: this may need Apple's SDK, which the build machine does not have. \
+             Without `--link there`, programs are linked on the Mac, which has it."
         );
     }
     Ok(done.status.code().unwrap_or(1))
@@ -141,6 +156,6 @@ fn zig_target(target: &str) -> Result<String> {
     Ok(format!("{arch}-macos.{version}-none"))
 }
 
-fn needs_apple_sdk(messages: &str) -> bool {
+fn may_need_apple_sdk(messages: &str) -> bool {
     NOT_IN_ZIG.iter().any(|m| messages.contains(m))
 }

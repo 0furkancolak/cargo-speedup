@@ -3,7 +3,7 @@
 
 use crate::capture::{self, Linked};
 use crate::cli::LinkAt;
-use crate::project::{canonical, cargo, output, path_from, stdout};
+use crate::project::{canonical, cargo, output, path_from, shell_quote, stdout};
 use crate::zig;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value as Json;
@@ -389,10 +389,9 @@ fn build(remote: &Remote, checkout: &Checkout, rust: &Rust, line: &CommandLine) 
         local_dir,
         _locks,
     } = send_source(remote, checkout)?;
-    let has_same_platform = server.prepare(rust)?;
+    let has_same_platform = server.prepare(rust, remote.link_at)?;
     let link_at = match remote.link_at {
         Some(LinkAt::There) if !has_same_platform => {
-            zig::arch(&rust.host)?;
             server.require_zig(rust)?;
             LinkAt::There
         }
@@ -947,10 +946,15 @@ impl Server<'_> {
     }
 
     /// Makes sure that the machine can build for our platform, and says if it
-    /// has that platform too.
-    fn prepare(&mut self, rust: &Rust) -> Result<bool> {
+    /// has that platform too. `link_at` is what the user asked for.
+    fn prepare(&mut self, rust: &Rust, link_at: Option<LinkAt>) -> Result<bool> {
         let (host, release, target) = (self.host, &rust.release, &rust.host);
         let found = self.find_rust(rust, Some(target))?;
+        let has_same_platform = found["host"] == target.as_str();
+        if link_at == Some(LinkAt::There) && !has_same_platform {
+            // Before asking for the target, which would not help.
+            zig::arch(target)?;
+        }
         if found["has_target"] != true {
             let add = format!(
                 "cd {} && rustup target add {target}",
@@ -963,7 +967,7 @@ impl Server<'_> {
             bail!("{host} cannot build for {target} yet. To install what is missing:\n  {fix}");
         }
         self.require_c_compiler(&found)?;
-        Ok(found["host"] == target.as_str())
+        Ok(has_same_platform)
     }
 
     /// The command that installs our Rust there. `extra_target` is what it
@@ -1241,11 +1245,6 @@ fn local_path(target_dir: &Path, product: &Json) -> Result<PathBuf> {
     Ok(target_dir.join(inside))
 }
 
-/// Makes one word of `arg` for a shell.
-pub(crate) fn shell_quote(arg: &str) -> String {
-    format!("'{}'", arg.replace('\'', r"'\''"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1301,14 +1300,6 @@ mod tests {
             assert!(take_options(&apart, None).is_err(), "{host:?}");
             assert!(take_options(&[], Some(host.into())).is_err(), "{host:?}");
         }
-    }
-
-    #[test]
-    fn quotes_arguments_for_the_remote_shell() {
-        assert_eq!(shell_quote("a b"), "'a b'");
-        assert_eq!(shell_quote("it's"), r"'it'\''s'");
-        assert_eq!(shell_quote("$(x)"), "'$(x)'");
-        assert_eq!(shell_quote(""), "''");
     }
 
     fn command_line(args: &str) -> CommandLine {

@@ -1397,7 +1397,8 @@ fn link_there_is_only_for_mac_programs_on_another_platform() {
         "host": "another",
         "release": rustc_field("release: "),
         "commit": rustc_field("commit-hash: "),
-        "has_target": true,
+        // No reason to ask for it: it would not help.
+        "has_target": false,
         "has_cc": true,
     });
     write_script(
@@ -1436,11 +1437,9 @@ fn client_with_zig(name: &str, link: &str) -> Client {
     client
 }
 
+/// Lets `app` print what C code returns as well.
 #[cfg(target_os = "macos")]
-#[test]
-fn link_there_uses_zig_for_a_mac_program() {
-    // Every path has a space.
-    let client = client_with_zig("zig there", ":");
+fn write_c_project(client: &Client) {
     client.write("app/src/seven.c", "int seven(void) { return 7; }\n");
     client.write(
         "app/build.rs",
@@ -1467,6 +1466,115 @@ fn main() {
          fn main() { println!(\"{} {}\", mid::mid(), unsafe { seven() }); }\n\
          #[test] fn passes() {}\n",
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn c_code_is_compiled_with_zig_and_linked_here() {
+    let client = client_with_zig("c-code", ":");
+    write_c_project(&client);
+    let calls = || {
+        let calls = fs::read_to_string(client.dir.join("zig")).unwrap();
+        fs::remove_file(client.dir.join("zig")).unwrap();
+        calls
+    };
+
+    let run = client.remote(&["run", "-p", "app"]);
+    assert_eq!(run.code, Some(0), "{}", run.log);
+    assert_eq!(run.stdout, "7 7\n");
+    let zig = calls();
+    let arch = client.target.split('-').next().unwrap();
+    for tool in ["cc", "c++"] {
+        let start = format!("zig {tool} -- -target {arch}-macos.");
+        let call = zig.lines().find(|l| l.starts_with(&start));
+        let call = call.unwrap_or_else(|| panic!("{start} in {zig}"));
+        assert!(call.contains("-none -fno-sanitize=undefined -c "), "{call}");
+    }
+    assert!(zig.contains("zig ar -- crs "), "{zig}");
+    assert_eq!(zig.lines().count(), 3, "no link and no probe: {zig}");
+
+    let run = client.remote(&["run", "-p", "app", "--link", "there"]);
+    assert_eq!(run.code, Some(0), "{}", run.log);
+    assert_eq!(run.stdout, "7 7\n");
+    let zig = calls();
+    let is_link = |l: &&str| l.contains("-target ") && !l.contains(" -c ");
+    assert_eq!(zig.lines().filter(is_link).count(), 1, "{zig}");
+
+    client.write("app/src/seven.c", "not C\n");
+    let broken = client.remote(&["build"]);
+    assert_eq!(broken.code, Some(101), "{}", broken.log);
+    assert!(broken.log.contains("seven.c:1"), "{}", broken.log);
+    assert!(!broken.log.contains("ziglang.org"), "{}", broken.log);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn c_code_without_zig_is_reported() {
+    let client = client_with_zig("c-code-without-zig", ":");
+    // This machine may have the real one.
+    client.serve_with(&format!(
+        "cd '{0}' && HOME='{0}' PATH='{1}/bin:/usr/bin:/bin' exec sh -c \"$*\"",
+        client.server_home().display(),
+        rustc_sysroot()
+    ));
+    let zigbuild = client.server_home().join(".cargo/bin/cargo-zigbuild");
+    write_c_project(&client);
+    let is_explained = || {
+        let built = client.remote(&["build"]);
+        assert_eq!(built.code, Some(101), "{}", built.log);
+        for part in [
+            "C code for macOS needs",
+            "cargo install --locked cargo-zigbuild",
+            "https://ziglang.org/download/",
+        ] {
+            assert!(built.log.contains(part), "{part} in {}", built.log);
+        }
+    };
+    write_script(&zigbuild, "echo 'Error: Failed to find zig' >&2; exit 1\n");
+    is_explained();
+    fs::remove_file(&zigbuild).unwrap();
+    is_explained();
+
+    let without_c = client.build(&["-p", "other"]);
+    assert!(
+        !without_c.log.contains("cargo-zigbuild"),
+        "{}",
+        without_c.log
+    );
+    assert!(client.product("other").is_file());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_c_compiler_that_the_server_sets_is_used() {
+    let client = client_with_zig("own-c-compiler", ":");
+    write_c_project(&client);
+    let own = client.dir.join("own-cc");
+    write_script(&own, "exec cc \"$@\"\n");
+    client.serve_with(&format!(
+        "cd '{0}' && HOME='{0}' CC_{1}='{2}' exec sh -c \"$*\"",
+        client.server_home().display(),
+        client.target.replace('-', "_"),
+        own.display()
+    ));
+    let zig = || fs::read_to_string(client.dir.join("zig")).unwrap();
+    client.build(&["-p", "app"]);
+    assert!(!zig().contains("zig cc "), "{}", zig());
+    assert!(zig().contains("zig c++ "), "{}", zig());
+
+    client.write("app/src/seven.c", "int seven(void) { return 8; }\n");
+    client.build(&["-p", "app", "--link", "there"]);
+    assert!(zig().contains("-c src/seven.c -o"), "{}", zig());
+    let compiles_c = |l: &&str| l.starts_with("zig cc ") && l.contains(" -c ");
+    assert_eq!(zig().lines().filter(compiles_c).count(), 1, "{}", zig());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn link_there_uses_zig_for_a_mac_program() {
+    // Every path has a space.
+    let client = client_with_zig("zig there", ":");
+    write_c_project(&client);
     // Cargo gives this to rustc and to build scripts, not to us.
     client.write(
         ".cargo/config.toml",
@@ -1480,7 +1588,8 @@ fn main() {
     let zig = fs::read_to_string(client.dir.join("zig")).unwrap();
     let arch = client.target.split('-').next().unwrap();
     for tool in ["cc", "c++"] {
-        let expected = format!("zig {tool} -- -target {arch}-macos.12.3-none ");
+        let expected =
+            format!("zig {tool} -- -target {arch}-macos.12.3-none -fno-sanitize=undefined ");
         assert!(zig.contains(&expected), "{expected} in {zig}");
     }
     assert!(zig.contains("zig ar -- crs "), "{zig}");
@@ -1535,7 +1644,7 @@ fn link_there_without_zig_is_reported() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_missing_framework_is_explained() {
-    let hint = "Leave out `--link there`";
+    let hint = "Without `--link there`";
     let fails_with = |name: &str, message: &str| {
         let link = format!("echo 'error: {message}' >&2; exit 1");
         let client = client_with_zig(name, &link);
