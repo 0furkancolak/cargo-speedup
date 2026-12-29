@@ -2,7 +2,7 @@
 //! over SSH and reads the last line of stdout; people read stderr.
 
 use crate::cli::{LinkAt, RemoteBuild, RemoteCheck};
-use crate::project::{canonical, path_from, stdout};
+use crate::project::{canonical, lock, path_from, stdout};
 use crate::{build, capture, wrapper, zig};
 use anyhow::{Context, Result};
 use serde_json::{Value as Json, json};
@@ -45,6 +45,8 @@ pub fn check(request: &RemoteCheck) -> Result<()> {
 /// Builds the project and reports Cargo's exit code and what was made.
 pub fn build(request: &RemoteBuild) -> Result<()> {
     let dir = enter_source(&request.dir, &request.cwd)?;
+    // The client has a lock too, but a build here can outlive its client.
+    let _lock = lock(&dir.join("lock"))?;
     let target_dir = dir.join("target");
     let capture_dir = dir.join("capture");
     let (name, value) = NO_INSTALL;
@@ -94,6 +96,8 @@ pub fn build(request: &RemoteBuild) -> Result<()> {
 /// come on stdin, relative to the source, with a zero byte after each.
 pub fn forget(dir: &Path) -> Result<()> {
     let source = canonical(&dir.join("src")).with_context(|| dir.display().to_string())?;
+    // A build that outlived its client may still read the files.
+    let _lock = lock(&dir.join("lock"))?;
     let mut names = Vec::new();
     std::io::stdin().read_to_end(&mut names)?;
     for name in names.split(|byte| *byte == 0).filter(|n| !n.is_empty()) {

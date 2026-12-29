@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value as Json;
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use toml_edit::DocumentMut;
@@ -49,6 +50,16 @@ pub(crate) fn output(cmd: &mut Command) -> Result<Vec<u8>> {
         bail!("{cmd:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
     }
     Ok(out.stdout)
+}
+
+/// Waits until no other remote command holds this file.
+pub(crate) fn lock(file: &Path) -> Result<File> {
+    let lock = File::create(file).with_context(|| file.display().to_string())?;
+    if lock.try_lock().is_err() {
+        eprintln!("cargo-speedup: waiting for another remote build, run or test to end");
+        lock.lock().with_context(|| file.display().to_string())?;
+    }
+    Ok(lock)
 }
 
 /// Makes one word of `arg` for a shell.

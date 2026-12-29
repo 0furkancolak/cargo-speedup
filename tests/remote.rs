@@ -76,10 +76,16 @@ impl Server {
         fs::write(path, text).unwrap();
     }
 
+    fn command(&self, name: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-speedup"));
+        command.args([name, "--dir"]).arg(&self.dir);
+        command
+    }
+
     fn build(&self, options: &[&str], command: &[&str]) -> Answer {
-        let out = Command::new(env!("CARGO_BIN_EXE_cargo-speedup"))
-            .args(["remote-build", "--target", &self.target, "--dir"])
-            .arg(&self.dir)
+        let out = self
+            .command("remote-build")
+            .args(["--target", &self.target])
             .args(options)
             .arg("--")
             .args(command)
@@ -280,16 +286,65 @@ fn tests_are_built_but_not_run_and_errors_are_reported() {
     );
 }
 
+/// One may be left over from a client that was cut off.
+#[test]
+fn another_build_of_the_project_on_the_server_is_waited_for() {
+    use std::io::{BufRead, Read};
+    use std::process::Stdio;
+    let server = Server::new("server-lock");
+    server.write("app/src/old.rs", "");
+    let held = fs::File::create(server.dir.join("lock")).unwrap();
+    held.lock().unwrap();
+    let names = server.dir.join("names");
+    fs::write(&names, "app/src/old.rs\0").unwrap();
+
+    let mut check = server.command("remote-check");
+    let checked = ran(check.arg(&server.target));
+    assert_eq!(checked.code, Some(0), "{}", checked.log);
+    assert_eq!(checked.log, "", "it only reads");
+
+    let mut build = server.command("remote-build");
+    build.args([
+        "--target",
+        &server.target,
+        "--link",
+        "here",
+        "--",
+        "build",
+        "-p",
+        "mac",
+    ]);
+    let mut forget = server.command("remote-forget");
+    forget.stdin(fs::File::open(&names).unwrap());
+    let mut waiting: Vec<_> = [build, forget]
+        .iter_mut()
+        .map(|command| {
+            let command = command.stdout(Stdio::null()).stderr(Stdio::piped());
+            let mut started = command.spawn().unwrap();
+            let mut log = std::io::BufReader::new(started.stderr.take().unwrap());
+            let mut first_line = String::new();
+            log.read_line(&mut first_line).unwrap();
+            (started, log, first_line)
+        })
+        .collect();
+    let is_there = server.dir.join("src/app/src/old.rs").exists();
+    let is_built = server.dir.join("target").exists();
+    held.unlock().unwrap();
+    for (started, log, text) in &mut waiting {
+        log.read_to_string(text).unwrap();
+        assert!(started.wait().unwrap().success(), "{text}");
+        assert_eq!(text.matches("waiting for another").count(), 1, "{text}");
+    }
+    assert!(is_there && !is_built, "both waited");
+    assert!(!server.dir.join("src/app/src/old.rs").exists());
+    assert!(server.dir.join("target").exists());
+}
+
 #[test]
 fn check_reports_the_rust_of_the_project() {
     let server = Server::new("check");
     let check = |target: &str| -> Json {
-        let out = Command::new(env!("CARGO_BIN_EXE_cargo-speedup"))
-            .args(["remote-check", "--dir"])
-            .arg(&server.dir)
-            .arg(target)
-            .output()
-            .unwrap();
+        let out = server.command("remote-check").arg(target).output().unwrap();
         assert!(out.status.success());
         serde_json::from_slice(&out.stdout).unwrap()
     };
@@ -1156,13 +1211,42 @@ fn an_empty_list_of_sent_files_starts_over() {
     client.build(&[]);
     let state = client.root().join(".git/cargo-speedup");
     let files = fs::read_dir(state).unwrap().map(|f| f.unwrap().path());
-    let lists: Vec<_> = files.filter(|f| !f.ends_with("lock")).collect();
+    let is_list = |file: &PathBuf| !file.ends_with("lock") && !file.ends_with("id");
+    let lists: Vec<_> = files.filter(is_list).collect();
     assert_eq!(lists.len(), 1, "{lists:?}");
     fs::write(&lists[0], "").unwrap();
 
     fs::remove_file(client.root().join("low/src/old.rs")).unwrap();
     client.build(&[]);
     assert!(!client.server_source().join("low/src/old.rs").exists());
+}
+
+/// Another machine may use the same path and the same account on the server.
+#[test]
+fn another_checkout_at_the_same_path_has_its_own_folder_on_the_server() {
+    let client = Client::new("same-path");
+    client.write("app/src/bin/only_a.rs", "fn main() {}\n");
+    client.build(&[]);
+    let id = client.root().join(".git/cargo-speedup/id");
+    let first_id = fs::read_to_string(&id).unwrap();
+    client.build(&[]);
+    assert_eq!(fs::read_to_string(&id).unwrap(), first_id);
+    let first = client.server_source();
+
+    // What the other machine has: the same path, and nothing of ours.
+    fs::remove_dir_all(client.root().join(".git/cargo-speedup")).unwrap();
+    fs::remove_dir_all(client.root().join("target")).unwrap();
+    fs::remove_file(client.root().join("app/src/bin/only_a.rs")).unwrap();
+    client.build(&[]);
+    assert!(!client.product("only_a").exists());
+    assert!(first.join("app/src/bin/only_a.rs").exists());
+    let projects = first.parent().unwrap().parent().unwrap();
+    assert_eq!(fs::read_dir(projects).unwrap().count(), 2);
+
+    // As after a crash of the machine.
+    fs::write(&id, "").unwrap();
+    client.build(&[]);
+    assert_eq!(fs::read_to_string(&id).unwrap().len(), first_id.len());
 }
 
 /// The scenario of the same name in `build.rs`, with the link made here.

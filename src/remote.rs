@@ -3,13 +3,14 @@
 
 use crate::capture::{self, Linked};
 use crate::cli::LinkAt;
-use crate::project::{canonical, cargo, output, path_from, shell_quote, stdout};
+use crate::project::{canonical, cargo, lock, output, path_from, shell_quote, stdout};
 use crate::zig;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value as Json;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -384,7 +385,7 @@ fn send_source<'a>(remote: &'a Remote, checkout: &'a Checkout) -> Result<Sent<'a
 
     let server = Server {
         host: &remote.host,
-        dir: checkout.dir_on_server(),
+        dir: checkout.dir_on_server()?,
         cwd: &checkout.cwd,
         toolchain: None,
         thaw: false,
@@ -650,10 +651,32 @@ impl Checkout {
         Ok(self.root.join(below_root).components().collect())
     }
 
-    /// Relative to the home folder, which is where SSH starts.
-    fn dir_on_server(&self) -> String {
-        let hash = short_hash(self.root.as_os_str().as_encoded_bytes());
-        format!(".cache/cargo-speedup/{hash}")
+    /// Relative to the home folder, which is where SSH starts. Another machine
+    /// may have the same path and the same account there, so the path is not enough.
+    fn dir_on_server(&self) -> Result<String> {
+        let id = self.id()?;
+        let path = self.root.as_os_str().as_encoded_bytes();
+        let hash = short_hash(&[path, b"\0", id.as_bytes()].concat());
+        Ok(format!(".cache/cargo-speedup/{hash}"))
+    }
+
+    /// A random name that this checkout keeps. Needs the lock of the checkout.
+    fn id(&self) -> Result<String> {
+        let file = self.state_dir.join("id");
+        if file.exists() {
+            let id = fs::read_to_string(&file).with_context(|| file.display().to_string())?;
+            // A crash of the machine can leave an empty file.
+            if id.len() == HASH_DIGITS {
+                return Ok(id);
+            }
+        }
+        // The standard library has no other source of random numbers.
+        let random = RandomState::new().hash_one(&self.root);
+        let id = short_hash(&random.to_le_bytes());
+        let part = file.with_extension("part");
+        fs::write(&part, &id)?;
+        fs::rename(part, &file).with_context(|| file.display().to_string())?;
+        Ok(id)
     }
 }
 
@@ -820,16 +843,6 @@ fn create_target_dir(dir: &Path) -> Result<()> {
                 # This file is a cache directory tag created by cargo-speedup.\n\
                 # For information about cache directory tags see https://bford.info/cachedir/\n";
     Ok(fs::write(dir.join("CACHEDIR.TAG"), mark)?)
-}
-
-/// Waits until no other remote build holds this file.
-fn lock(file: &Path) -> Result<File> {
-    let lock = File::create(file).with_context(|| file.display().to_string())?;
-    if lock.try_lock().is_err() {
-        eprintln!("cargo-speedup: waiting for another remote build or --run-there to end");
-        lock.lock().with_context(|| file.display().to_string())?;
-    }
-    Ok(lock)
 }
 
 /// The Rust that this machine uses for the project.
