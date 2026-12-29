@@ -673,6 +673,57 @@ fn a_build_in_a_member_builds_that_member() {
     assert!(client.root().join("target/debug/app").is_file());
 }
 
+/// How we print a command of Rust that the user can run on the build machine.
+fn install_line(command: &str) -> String {
+    format!("ssh {HOST} 'env PATH=\"$HOME/.cargo/bin:$PATH\" {command}'\n")
+}
+
+/// rustup changes the PATH only for shells that a person uses.
+#[test]
+fn printed_commands_run_when_rust_is_only_in_its_own_folder() {
+    let client = Client::new("printed-commands");
+    let programs = client.server_home().join(".cargo/bin");
+    let run_printed_line = |log: &str| {
+        let line = log.lines().map(str::trim).find(|l| l.starts_with("ssh "));
+        let line = line.unwrap_or_else(|| panic!("no command in {log}"));
+        let ran = ran(client.command("sh").args(["-c", line]));
+        assert_eq!(ran.code, Some(0), "{line}: {}", ran.log);
+        ran.stdout
+    };
+    let serve_with_path = |path: &str| {
+        client.serve_with(&format!(
+            "cd '{0}' && HOME='{0}' PATH='{path}' exec sh -c \"$*\"",
+            client.server_home().display()
+        ));
+    };
+
+    serve_with_path("/usr/bin:/bin");
+    fs::remove_file(programs.join("cargo-speedup")).unwrap();
+    write_script(&programs.join("cargo"), "echo \"cargo $*\"\n");
+    let built = client.remote(&["build"]);
+    let printed = run_printed_line(&built.log);
+    assert!(printed.starts_with("cargo install --locked --git "));
+    fs::remove_file(programs.join("cargo")).unwrap();
+
+    serve_with_path(&format!("{}/bin:/usr/bin:/bin", rustc_sysroot()));
+    let real = env!("CARGO_BIN_EXE_cargo-speedup");
+    write_script(
+        &programs.join("cargo-speedup"),
+        &format!("'{real}' \"$@\" | sed 's/\"has_target\":true/\"has_target\":false/'\n"),
+    );
+    write_script(&programs.join("rustup"), "echo \"rustup $*\"; pwd\n");
+    // The folder decides which toolchain gets the target.
+    client.write("it's here/note", "");
+    let built = ran(client
+        .speedup()
+        .args(["build", "--remote", HOST])
+        .current_dir(client.root().join("it's here")));
+    let printed = run_printed_line(&built.log);
+    let expected = format!("rustup target add {}\n", client.target);
+    assert!(printed.starts_with(&expected), "{printed}");
+    assert!(printed.ends_with("/src/it's here\n"), "{printed}");
+}
+
 #[test]
 fn the_release_is_asked_for_when_the_default_rust_differs() {
     let client = Client::new("toolchain");
@@ -697,10 +748,10 @@ fn the_release_is_asked_for_when_the_default_rust_differs() {
     write_script(&rustc, old);
     let built = client.remote(&["build"]);
     assert_eq!(built.code, Some(1), "{}", built.log);
-    let install = format!(
-        "ssh {HOST} rustup toolchain install {release} --profile minimal -t {}",
+    let install = install_line(&format!(
+        "rustup toolchain install {release} --profile minimal -t {}",
         client.target
-    );
+    ));
     assert!(built.log.contains(&install), "{}", built.log);
 }
 
@@ -726,11 +777,11 @@ fn a_server_that_cannot_build_is_reported() {
     };
     let log = answer(("version", "0.0.1".into()));
     assert!(log.contains("0.0.1"), "{log}");
-    let install = format!(
-        "ssh {HOST} cargo install --locked --git {} --tag v{}",
+    let install = install_line(&format!(
+        "cargo install --locked --git {} --tag v{}",
         env!("CARGO_PKG_REPOSITORY"),
         env!("CARGO_PKG_VERSION")
-    );
+    ));
     assert!(log.contains(&install), "{log}");
     let log = answer(("has_target", false.into()));
     assert!(log.contains("rustup target add"), "{log}");
@@ -1656,7 +1707,7 @@ fn link_there_without_zig_is_reported() {
     );
     let built = client.remote(&["build", "--link", "there"]);
     assert_eq!(built.code, Some(1), "{}", built.log);
-    let install = format!("ssh {HOST} cargo install --locked cargo-zigbuild\n");
+    let install = install_line("cargo install --locked cargo-zigbuild");
     assert!(built.log.contains(&install), "{}", built.log);
     let download = "https://ziglang.org/download/";
     assert!(built.log.contains(download), "{}", built.log);

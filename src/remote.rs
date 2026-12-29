@@ -27,6 +27,11 @@ const SSH_OPTIONS: [&str; 6] = [
     "ControlPath=~/.ssh/cargo-speedup-%C",
 ];
 
+/// Starts a command on the build machine that needs Rust: rustup puts its folder
+/// on the PATH only in shells that a person uses. `env`, as not every login
+/// shell knows `NAME=value command`.
+const WITH_RUST: &str = r#"env PATH="$HOME/.cargo/bin:$PATH""#;
+
 /// Cargo options that would change what is built, or where to.
 const UNSUPPORTED: [&str; 8] = [
     "--release",
@@ -956,13 +961,13 @@ impl Server<'_> {
             zig::arch(target)?;
         }
         if found["has_target"] != true {
-            let add = format!(
-                "cd {} && rustup target add {target}",
-                shell_quote(&format!("{}/src/{}", self.dir, self.cwd))
-            );
             let fix = match self.toolchain {
                 Some(_) => self.install_rust(release, Some(target)),
-                None => format!("ssh {host} {}", shell_quote(&add)),
+                None => {
+                    // The project may have a toolchain of its own.
+                    let source = format!("{}/src/{}", self.dir, self.cwd);
+                    self.rust_command(Some(&source), &format!("rustup target add {target}"))
+                }
             };
             bail!("{host} cannot build for {target} yet. To install what is missing:\n  {fix}");
         }
@@ -974,8 +979,16 @@ impl Server<'_> {
     /// needs besides its own platform.
     fn install_rust(&self, release: &str, extra_target: Option<&str>) -> String {
         let add = extra_target.map_or(String::new(), |target| format!(" -t {target}"));
-        let host = self.host;
-        format!("ssh {host} rustup toolchain install {release} --profile minimal{add}")
+        let install = format!("rustup toolchain install {release} --profile minimal{add}");
+        self.rust_command(None, &install)
+    }
+
+    /// The line with which the user runs a command of Rust there, in `folder`
+    /// or else in the home folder.
+    fn rust_command(&self, folder: Option<&str>, command: &str) -> String {
+        let enter = folder.map_or(String::new(), |f| format!("cd {} && ", shell_quote(f)));
+        let there = format!("{enter}{WITH_RUST} {command}");
+        format!("ssh {} {}", self.host, shell_quote(&there))
     }
 
     fn require_c_compiler(&self, found: &Json) -> Result<()> {
@@ -996,9 +1009,9 @@ impl Server<'_> {
         if self.check(&["--zig", &rust.host])?["has_zig"] != true {
             bail!(
                 "{host} cannot link programs for macOS yet: --link there needs cargo-zigbuild \
-                 and Zig on it. To install cargo-zigbuild:\n  \
-                 ssh {host} cargo install --locked cargo-zigbuild\n\
-                 Zig must be on the PATH there. To get it: https://ziglang.org/download/"
+                 and Zig on it. To install cargo-zigbuild:\n  {}\n\
+                 Zig must be on the PATH there. To get it: https://ziglang.org/download/",
+                self.rust_command(None, "cargo install --locked cargo-zigbuild")
             );
         }
         Ok(())
@@ -1047,12 +1060,12 @@ impl Server<'_> {
 
     /// The command that installs our own version there.
     fn install_speedup(&self) -> String {
-        format!(
-            "ssh {} cargo install --locked --git {} --tag v{}",
-            self.host,
+        let install = format!(
+            "cargo install --locked --git {} --tag v{}",
             env!("CARGO_PKG_REPOSITORY"),
             env!("CARGO_PKG_VERSION")
-        )
+        );
+        self.rust_command(None, &install)
     }
 
     /// Runs `cargo-speedup` there and reads the last line that it prints.
@@ -1082,8 +1095,7 @@ impl Server<'_> {
 
     /// The start of a command there that needs Rust.
     fn env(&self) -> String {
-        // `env`, as not every login shell knows `NAME=value command`.
-        let mut env = r#"env PATH="$HOME/.cargo/bin:$PATH" RUSTUP_AUTO_INSTALL=0"#.to_string();
+        let mut env = format!("{WITH_RUST} RUSTUP_AUTO_INSTALL=0");
         if let Some(toolchain) = &self.toolchain {
             env += &format!(" RUSTUP_TOOLCHAIN={}", shell_quote(toolchain));
         }
