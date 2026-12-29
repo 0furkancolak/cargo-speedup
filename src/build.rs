@@ -11,7 +11,9 @@ use std::process::{Command, ExitStatus, Stdio};
 
 pub fn run(args: &[String]) -> Result<i32> {
     let (remote, args) = remote::take_options(args, std::env::var(remote::HOST).ok())?;
-    if let Some(remote) = remote {
+    if let Some(remote) = remote
+        && !remote::asks_for_help(&args)?
+    {
         return remote::run(&remote, &args);
     }
     run_cargo(&args, |cargo| Ok(cargo.status()?))

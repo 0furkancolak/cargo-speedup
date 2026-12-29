@@ -913,6 +913,25 @@ fn unsupported_requests_do_not_reach_the_server() {
     assert_eq!(client.commands(), "");
 }
 
+#[test]
+fn help_is_that_of_the_cargo_command() {
+    let client = Client::new("help");
+    for (args, usage) in [
+        (&["run", "--help"][..], "Usage: cargo run"),
+        (&["run", "--run-there", "-qh"], "Usage: cargo run"),
+        (&["test", "name", "-h"], "Usage: cargo test"),
+        (&["build", "--release", "--help"], "Usage: cargo build"),
+    ] {
+        let help = client.remote(args);
+        assert_eq!(help.code, Some(0), "{args:?}: {}", help.log);
+        assert!(help.stdout.contains(usage), "{args:?}: {}", help.stdout);
+    }
+    assert_eq!(client.commands(), "");
+    // The program has a help of its own.
+    let run = client.remote(&["run", "-p", "app", "--", "--help"]);
+    assert_eq!(run.stdout, "7\n", "{}", run.log);
+}
+
 const PRINTS_ITS_HOME_AND_INPUT: &str = r#"fn main() {
     println!("home {}", std::env::var("HOME").unwrap());
     for arg in std::env::args().skip(1) {
@@ -1410,6 +1429,28 @@ fn run_asks_for_a_name_when_there_are_two_programs() {
 }
 
 #[test]
+fn run_names_the_features_that_the_only_program_needs() {
+    let client = Client::new("required-features");
+    let manifest = fs::read_to_string(client.root().join("other/Cargo.toml")).unwrap();
+    client.write(
+        "other/Cargo.toml",
+        &format!(
+            "{manifest}[features]\nx = []\n\
+             [[bin]]\nname = \"other\"\npath = \"src/main.rs\"\nrequired-features = [\"x\"]\n"
+        ),
+    );
+    let run = client.remote(&["run", "-p", "other"]);
+    assert_eq!(run.code, Some(101), "{}", run.log);
+    assert!(
+        run.log.contains("requires the features: `x`"),
+        "{}",
+        run.log
+    );
+    let run = client.remote(&["run", "-p", "other", "--features", "x"]);
+    assert_eq!(run.code, Some(0), "{}", run.log);
+}
+
+#[test]
 fn a_failing_test_fails_the_command() {
     let client = Client::new("failing-test");
     client.write(
@@ -1422,6 +1463,8 @@ fn a_failing_test_fails_the_command() {
     let stopped = test(&["--link", "here"]);
     assert_eq!(stopped.code, Some(101), "{}", stopped.log);
     assert!(stopped.stdout.contains("fails ... FAILED"));
+    let error = stopped.log.lines().find(|l| l.starts_with("error: "));
+    assert!(error.unwrap().contains("/a-"), "{}", stopped.log);
     assert!(!stopped.stdout.contains("later"), "{}", stopped.stdout);
     assert!(!client.product("app").exists(), "only tests are linked");
 

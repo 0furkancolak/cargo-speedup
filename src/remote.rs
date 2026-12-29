@@ -235,8 +235,7 @@ impl CommandLine {
         };
         let defaults = packages.iter().filter_map(|p| p["default_run"].as_str());
         if let [name] = defaults.collect::<Vec<_>>().as_slice() {
-            self.args_there
-                .extend(["--bin".to_string(), name.to_string()]);
+            self.build_only(name);
             return Ok(());
         }
         let targets = packages.iter().filter_map(|p| p["targets"].as_array());
@@ -245,7 +244,17 @@ impl CommandLine {
             kinds.is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
         };
         let programs: Vec<_> = targets.flatten().filter(is_program).collect();
-        refuse_unless_one(&programs)
+        refuse_unless_one(&programs)?;
+        // Cargo leaves out a program without its `required-features` silently,
+        // unless it is asked for by name.
+        let name = programs.first().and_then(|p| p["name"].as_str());
+        self.build_only(name.context("a program without a name")?);
+        Ok(())
+    }
+
+    fn build_only(&mut self, program: &str) {
+        let options = ["--bin", program].map(str::to_string);
+        self.args_there.extend(options);
     }
 
     /// The packages that the command is for, unless only Cargo can tell.
@@ -266,6 +275,12 @@ impl CommandLine {
         };
         wanted.into_iter().map(find).collect()
     }
+}
+
+/// Cargo on this machine answers this one. `args` starts with the Cargo command.
+pub fn asks_for_help(args: &[String]) -> Result<bool> {
+    let line = CommandLine::parse(args)?;
+    Ok(line.has("--help") || line.has("-h"))
 }
 
 fn is_option(arg: &str) -> bool {
@@ -495,11 +510,12 @@ fn run_tests(
         let name = program.get_program().display().to_string();
         eprintln!("cargo-speedup: running {name}");
         program.current_dir(checkout.package_dir(test)?);
-        let status = program.args(&line.program_args).status().context(name)?;
+        let status = program.args(&line.program_args).status();
+        let status = status.with_context(|| format!("could not run {name}"))?;
         if status.success() {
             continue;
         }
-        eprintln!("error: a test program failed ({status})");
+        eprintln!("error: the test program {name} failed ({status})");
         if !line.has("--no-fail-fast") {
             // Like Cargo, as a program with its own `main` may use another code.
             return Ok(status.code().unwrap_or(TESTS_FAILED));
