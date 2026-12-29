@@ -25,7 +25,7 @@
 
 Bir fonksiyonun içinde tek satır değiştiriyorsunuz. Cargo ona bağlı bütün crate'leri yeniden derliyor, oysa çoğu o fonksiyonun yalnızca imzasını görüyor. Çok crate'li bir projede sonucu değiştirmeyen bir iş için bekliyorsunuz.
 
-Cargo Speedup kaynağın eski ve yeni halini karşılaştırır. Değişikliği başka bir crate göremiyorsa düzenlenen crate'i derler, programı bağlar ve gerisine dokunmaz. Ayrıca derleme ayarlarını kendi projenizde ölçüp işe yarayanları önerebilir.
+Cargo Speedup kaynağın eski ve yeni halini karşılaştırır. Değişikliği başka bir crate göremiyorsa düzenlenen crate'i derler, programı linkler ve gerisine dokunmaz. Ayrıca derleme ayarlarını kendi projenizde ölçüp işe yarayanları önerebilir.
 
 ## Özellikler
 
@@ -34,7 +34,7 @@ Cargo Speedup kaynağın eski ve yeni halini karşılaştırır. Değişikliği 
 - **Şüphede tam derler.** Karar veremediği her şeyi görünür sayar ve bağlı crate'leri de derler.
 - **Ayarları ölçer.** `cargo speedup` debug bilgisi ve linker gibi ayarları projenizin bir kopyasında dener.
 - **Şansa bakmaz.** En iyi birleşim ikinci kez ölçülür. Kazanç tekrarlanmazsa hiçbir şey önerilmez.
-- **Başka bir makine derleyebilir.** `--remote` ile SSH üzerinden ulaştığınız bir sunucu derler, makineniz programı bağlar ve çalıştırır.
+- **Başka bir makine derleyebilir.** `--remote` ile SSH üzerinden ulaştığınız bir sunucu derler, makineniz programı linkler ve çalıştırır.
 - **Dosyalarınız olduğu gibi kalır.** Ayarlar yalnızca `cargo speedup apply` komutuyla yazılır.
 
 ## Sonuçlar
@@ -103,11 +103,11 @@ Kendi projeniz olmadan görmek isterseniz bu reponun bir kopyasında `./demo.sh`
 cargo speedup run --remote myserver   # ~/.ssh/config dosyasındaki bir ad
 ```
 
-Sunucu derler, makineniz programı bağlar ve çalıştırır. Linux ve macOS makineleri arasında `build`, `check`, `run` ve `test` için çalışır. `--run-there` ile programlar ve testler de sunucuda çalışır.
+Sunucu derler, makineniz programı linkler ve çalıştırır. Linux ve macOS makineleri arasında `build`, `check`, `run` ve `test` için çalışır. `--run-there` ile programlar ve testler de sunucuda çalışır.
 
 Derleme yükünü makinenizden alır. Yalnızca sunucu makinenizden belirgin biçimde hızlıysa ya da makineniz meşgulse daha hızlıdır. ripgrep, Apple M4 ve 8 iş parçacıklı eski bir sunucuyla tek başına Mac daha hızlıydı: ilk derleme 33,2 yerine 10,0 saniye, düzenleme sonrası derleme 3,4 yerine yaklaşık 1 saniye sürdü.
 
-Sunucuda anahtarla SSH erişimi, `rsync`, bir C derleyicisi, aynı Rust sürümü ve cargo-speedup'ın aynı sürümü gerekir. Araç oraya hiçbir şey kurmaz. Bir şey eksikse onu kuran komutu yazar.
+Sunucuda anahtarla SSH erişimi, `rsync`, bir C derleyicisi, aynı Rust sürümü ve cargo-speedup'ın aynı sürümü gerekir. Araç oraya hiçbir şey kurmaz. Bir şey eksikse nasıl kurulacağını yazar. Proje bir Git reposunda olmalıdır.
 
 > [!WARNING]
 > Sunucu build script'lerinizi ve proc macro'larınızı çalıştırır, geri gönderdikleri de makinenizde çalışır. Yalnızca kendi makineniz kadar güvendiğiniz bir sunucu kullanılmalıdır.
@@ -122,7 +122,7 @@ Seçenekler, Tailscale, WireGuard ve Cloudflare Tunnel örnekleri ve bütün öl
 - Yalnızca `opt-level = 0` crate'lerde tam çalışır, workspace dışındaki bağımlılıklara dokunmaz.
 - Düzenlenen crate'i bir proc macro kullanıyorsa, o makroyu kullanan crate'ler yeniden derlenebilir. macOS ve Windows'ta bu hep olur.
 - `RUSTC_WORKSPACE_WRAPPER` ile birlikte kullanılamaz. Normal `cargo build` ile dönüşümlü kullanınca workspace crate'leri iki kez derlenir.
-- Uzak derleme yalnızca kararlı Rust ve dev profiliyle çalışır. Git'in yok saydığı dosyalar gönderilmez, Git alt modülleri desteklenmez. Doc testleri yalnızca `--run-there` ile çalışır. Linux sunucu Mac için derliyorsa C kodu içeren crate'ler orada Zig ister. Ayrıntılar [uzak derlemenin sınırlarındadır](docs/usage.tr.md#uzak-derlemenin-sınırları).
+- Uzak derleme yalnızca kararlı Rust ve dev profiliyle çalışır. Git'in yok saydığı dosyalar gönderilmez, Git alt modülleri desteklenmez. Doc testleri yalnızca `--run-there` ile çalışır. Linux sunucu Mac için derliyorsa C kodu içeren crate'ler orada Zig ister. Platformu farklı bir sunucuda Linux programı derlenirken bunlar orada bir çapraz C derleyicisi ister. Ortam değişkenleri sunucuya aktarılmaz. Ayrıntılar [uzak derlemenin sınırlarındadır](docs/usage.tr.md#uzak-derlemenin-sınırları).
 - [Sonuçlar](#sonuçlar) bölümündeki süreler Linux'tandır.
 
 Ayrıntılar [tam listededir](docs/usage.tr.md#atlamanın-sınırları). Ölçmenin de [kendi sınırları](docs/usage.tr.md#ölçmenin-sınırları) vardır.

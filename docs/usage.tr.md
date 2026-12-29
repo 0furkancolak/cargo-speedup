@@ -114,16 +114,16 @@ Seçenekler `--` işaretinden önce yazılır. Bitmiş programlar `target/<platf
 
 ### Gerekenler
 
-İki makinede de Linux veya macOS çalışır.
+İki makinede de Linux veya macOS çalışır, proje de bir Git reposundadır.
 
 - **Sunucu:** anahtarla SSH erişimi, `rsync`, bir C derleyicisi (`cc`), cargo-speedup'ın aynı sürümü, aynı Rust sürümü ve makinenizin hedefi (`rustup target add`). `--run-there` ile hedef gerekmez.
 - **Bu makine:** `ssh`, `rsync`, `git` ve linklemek için `cc`. Mac'te `cc`, Xcode komut satırı araçlarıyla gelir.
 
-Araç sunucuya hiçbir şey kurmaz. Bir şey eksikse durur ve onu kuran komutu yazar. Eski bir rustup sürümü, projenin adını verdiği toolchain'i kendiliğinden kurabilir.
+Araç sunucuya hiçbir şey kurmaz. Bir şey eksikse durur ve nasıl kurulacağını yazar: Rust ile gelenler için komutu, `cc` ve `rsync` için Debian ve Ubuntu örneğini, Zig için indirme bağlantısını verir. Eski bir rustup sürümü, projenin adını verdiği toolchain'i kendiliğinden kurabilir.
 
 ### SSH
 
-Araç `ssh` komutunu çağırır ve `~/.ssh/config` dosyanızı kullanır. Kendisi port veya tünel açmaz. `ssh myserver` soru sormadan bağlanıyorsa bağlantı hazırdır. Birkaç örnek:
+Araç `ssh` komutunu çağırır ve `~/.ssh/config` dosyanızı kullanır. Kendisi port veya tünel açmaz. Bağlantı derlemeden sonra 60 saniye açık kalır, böylece sonraki derleme daha hızlı başlar. `ssh myserver` soru sormadan bağlanıyorsa bağlantı hazırdır. Birkaç örnek:
 
 ```text
 # Tailscale: makinenin tailnet'teki adı
@@ -153,6 +153,8 @@ Linux sunucu Mac için derlerken, C kodu içeren crate'ler sunucuda [cargo-zigbu
 
 `--link there` de platformlar farklıysa, C kodu olsun olmasın, ikisini birden ister. Bu durumda yalnızca macOS programları için çalışır.
 
+Platformu farklı bir sunucuda Linux programı derlenirken, C kodu içeren crate'ler sunucuda ayarlanmış bir çapraz C derleyicisi ister, örneğin `CC_<target>` ile. Bu, sunucu Mac olduğunda ve işlemcisi farklı bir Linux sunucuda geçerlidir. Programın kendisi makinenizde, onun kendi `cc`'siyle linklenir.
+
 Framework'ler ve Apple'ın kendi kitaplıkları Apple'ın SDK'sını ister, o da yalnızca Mac'te vardır. Bunları kullanan programlar Mac'te linklenir, varsayılan da budur. SDK'daki başlık dosyalarını, örneğin bir framework'ünkileri kullanan C kodu Mac'te derlenmelidir.
 
 ### Neler gönderilir?
@@ -167,7 +169,9 @@ Git çalışma kopyasındaki dosyalar sunucuda `~/.cache/cargo-speedup/` altına
 ### Uzak derlemenin sınırları
 
 - Yalnızca kararlı Rust ve dev profili. `--release`, `--profile` ve `--target` gibi seçenekler reddedilir.
-- Bu makinedeki `RUSTFLAGS` ve `CARGO_PROFILE_*` aktarılmaz, ayarlıysa araç uyarır. Çalışma kopyasının dışındaki Cargo ayarları da (örneğin `~/.cargo/config.toml`) aktarılmaz.
+- Bu makinedeki `RUSTFLAGS` ve `CARGO_PROFILE_*` aktarılmaz, ayarlıysa araç uyarır.
+- Araç öbür ortam değişkenlerini de aktarmaz ve bunlar için uyarmaz. Build script'ler ve `env!` bunları görmez, `--run-there` ile çalışan programlar ve testler de görmez: `RUST_LOG=debug cargo speedup run --run-there` etkisizdir. Bu makinede çalışan programlar ve testler değişkenleri her zamanki gibi alır.
+- Çalışma kopyasının dışındaki Cargo ayarları (örneğin `~/.cargo/config.toml`) aktarılmaz.
 - `env!("CARGO_MANIFEST_DIR")` ve `env!("CARGO_BIN_EXE_...")`, bitmiş programda sunucunun klasörlerini gösterir. Dosyaları bunlarla bulan testler `--run-there` ile çalışır.
 - Doc testleri çalışmaz. Bir proc macro'nun testleri yalnızca iki makinenin platformu aynıysa çalışır. `--run-there` ile ikisi de çalışır.
 - `--quiet` test programlarına ulaşmaz. `cargo speedup test -- --quiet` ulaşır.

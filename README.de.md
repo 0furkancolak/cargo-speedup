@@ -107,7 +107,7 @@ Der Server kompiliert, Ihr Rechner linkt und startet das Programm. Das geht mit 
 
 Das nimmt Ihrem Rechner die Last des Kompilierens ab. Schneller ist es nur, wenn der Server deutlich schneller ist als Ihr Rechner oder Ihr Rechner gerade ausgelastet ist. Mit ripgrep, einem Apple M4 und einem älteren Server mit 8 Threads war der Mac allein schneller: 10,0 s statt 33,2 s beim ersten Build und etwa 1 s statt 3,4 s nach einer Änderung.
 
-Der Server braucht einen SSH-Zugang mit Schlüssel, `rsync`, einen C-Compiler, dieselbe Rust-Version und dieselbe Version von cargo-speedup. Das Programm installiert dort nichts. Fehlt etwas, nennt es den Befehl, der es installiert.
+Der Server braucht einen SSH-Zugang mit Schlüssel, `rsync`, einen C-Compiler, dieselbe Rust-Version und dieselbe Version von cargo-speedup. Das Programm installiert dort nichts. Fehlt etwas, sagt es, wie es sich installieren lässt. Das Projekt muss in einem Git-Repository liegen.
 
 > [!WARNING]
 > Der Server führt Ihre Build-Skripte und Proc-Macros aus, und was er zurückschickt, läuft auf Ihrem Rechner. Verwenden Sie nur einen Server, dem Sie so sehr vertrauen wie Ihrem eigenen Rechner.
@@ -122,7 +122,7 @@ Die Optionen, Beispiele für Tailscale, WireGuard und Cloudflare Tunnel und alle
 - Vollständig arbeitet es nur bei Crates mit `opt-level = 0`. Abhängigkeiten außerhalb des Workspace bleiben unberührt.
 - Nutzt ein Proc-Macro die geänderte Crate, werden die Crates mit diesem Makro möglicherweise neu kompiliert. Unter macOS und Windows geschieht das immer.
 - Es lässt sich nicht mit `RUSTC_WORKSPACE_WRAPPER` kombinieren. Im Wechsel mit dem normalen `cargo build` werden Workspace-Crates doppelt kompiliert.
-- Builds auf einem anderen Rechner gehen nur mit stabilem Rust und dem Dev-Profil. Von Git ignorierte Dateien werden nicht gesendet, Git-Submodule nicht unterstützt. Doc-Tests laufen nur mit `--run-there`. Baut ein Linux-Server für einen Mac, brauchen Crates mit C-Code dort Zig. Mehr dazu in den [Grenzen dieser Builds](docs/usage.md#limits-of-remote-builds).
+- Builds auf einem anderen Rechner gehen nur mit stabilem Rust und dem Dev-Profil. Von Git ignorierte Dateien werden nicht gesendet, Git-Submodule nicht unterstützt. Doc-Tests laufen nur mit `--run-there`. Baut ein Linux-Server für einen Mac, brauchen Crates mit C-Code dort Zig. Für ein Linux-Programm auf einem Server mit anderer Plattform brauchen sie dort einen C-Cross-Compiler. Umgebungsvariablen werden nicht an den Server weitergegeben. Mehr dazu in den [Grenzen dieser Builds](docs/usage.md#limits-of-remote-builds).
 - Die Zeiten unter [Ergebnisse](#ergebnisse) stammen von Linux.
 
 Einzelheiten stehen in der [vollständigen Liste](docs/usage.md#limits-of-skipping). Auch das Messen hat [eigene Grenzen](docs/usage.md#limits-of-measuring).

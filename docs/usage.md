@@ -114,16 +114,16 @@ The options go before a `--`. Finished programs are in `target/<platform>/debug/
 
 ### What is needed
 
-Both machines run Linux or macOS.
+Both machines run Linux or macOS, and the project is in a Git repository.
 
 - **Server:** SSH access with a key, `rsync`, a C compiler (`cc`), cargo-speedup in the same version, the same Rust release, and the target of your machine (`rustup target add`). With `--run-there` the target is not needed.
 - **This machine:** `ssh`, `rsync`, `git` and, for linking, `cc`. On a Mac, `cc` comes with the Xcode command line tools.
 
-The tool installs nothing on the server. If something is missing, it stops and prints the command that installs it. An old version of rustup may install by itself the toolchain that a project names.
+The tool installs nothing on the server. If something is missing, it stops and says how to install it: with the command for what comes from Rust, with an example for Debian and Ubuntu for `cc` and `rsync`, and with a download link for Zig. An old version of rustup may install by itself the toolchain that a project names.
 
 ### SSH
 
-The tool calls `ssh` and uses your `~/.ssh/config`. It opens no port and no tunnel of its own. The connection is ready when `ssh myserver` works without a question. Some examples:
+The tool calls `ssh` and uses your `~/.ssh/config`. It opens no port and no tunnel of its own. The connection stays open for 60 seconds after a build, so that the next one starts faster. The connection is ready when `ssh myserver` works without a question. Some examples:
 
 ```text
 # Tailscale: the name of the machine in your tailnet
@@ -153,6 +153,8 @@ When a Linux server builds for a Mac, crates with C code need [cargo-zigbuild](h
 
 `--link there` needs both as well, with or without C code, whenever the platforms differ. It then works only for macOS programs.
 
+For a Linux program on a server with another platform, crates with C code need a C cross compiler that is set up on the server, for example with `CC_<target>`. This applies to a Mac as the server and to a Linux server with another processor. The program itself is linked on your machine with its own `cc`.
+
 Frameworks and Apple's own libraries need Apple's SDK, which only a Mac has. Programs that use them are linked on the Mac, which is the default. C code that includes headers of the SDK, such as those of a framework, must be built on a Mac.
 
 ### What is sent
@@ -167,7 +169,9 @@ The files of the Git checkout go to `~/.cache/cargo-speedup/` on the server, wit
 ### Limits of remote builds
 
 - Only stable Rust and the dev profile. Options such as `--release`, `--profile` and `--target` are refused.
-- `RUSTFLAGS` and `CARGO_PROFILE_*` of this machine are not passed on, and the tool warns when they are set. Cargo settings outside the checkout, such as `~/.cargo/config.toml`, are not passed on either.
+- `RUSTFLAGS` and `CARGO_PROFILE_*` of this machine are not passed on, and the tool warns when they are set.
+- The tool passes on no other environment variables either, and does not warn about them. Build scripts and `env!` do not see them, nor do programs and tests with `--run-there`: `RUST_LOG=debug cargo speedup run --run-there` has no effect. Programs and tests that run on this machine get its variables as usual.
+- Cargo settings outside the checkout, such as `~/.cargo/config.toml`, are not passed on.
 - `env!("CARGO_MANIFEST_DIR")` and `env!("CARGO_BIN_EXE_...")` name folders of the server in the finished program. Tests that use them to find files work with `--run-there`.
 - Doc tests do not run. Tests of a proc macro run only when both machines have the same platform. With `--run-there` both run.
 - `--quiet` does not reach the test programs. `cargo speedup test -- --quiet` does.
