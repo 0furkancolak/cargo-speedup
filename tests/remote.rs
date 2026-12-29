@@ -1446,7 +1446,11 @@ fn write_c_project(client: &Client) {
         r#"use std::process::Command;
 fn main() {
     let target = std::env::var("TARGET").unwrap().replace('-', "_");
-    let tool = |name: &str| Command::new(std::env::var_os(format!("{name}_{target}")).unwrap());
+    let tool = |name: &str| {
+        let own = match name { "CC" => "cc", "CXX" => "c++", _ => "ar" };
+        let set = std::env::var_os(format!("{name}_{target}"));
+        Command::new(set.unwrap_or(own.into()))
+    };
     let out = std::env::var("OUT_DIR").unwrap();
     for compiler in ["CC", "CXX"] {
         let object = format!("{out}/{compiler}.o");
@@ -1542,6 +1546,24 @@ fn c_code_without_zig_is_reported() {
         without_c.log
     );
     assert!(client.product("other").is_file());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_compiles_c_code_for_another_mac_without_zig() {
+    let client = client_with_zig("c-code-on-a-mac", ":");
+    let other_mac = if client.target.starts_with("aarch64") {
+        "x86_64-apple-darwin"
+    } else {
+        "aarch64-apple-darwin"
+    };
+    write_rustc_of(other_mac, &client.server_home().join(".cargo/bin"));
+    write_c_project(&client);
+    let run = client.remote(&["run", "-p", "app"]);
+    assert_eq!(run.code, Some(0), "{}", run.log);
+    assert_eq!(run.stdout, "7 7\n");
+    let zig = fs::read_to_string(client.dir.join("zig")).unwrap_or_default();
+    assert_eq!(zig, "", "Zig was called");
 }
 
 #[cfg(target_os = "macos")]

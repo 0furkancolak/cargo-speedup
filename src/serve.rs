@@ -62,7 +62,8 @@ pub fn build(request: &RemoteBuild) -> Result<()> {
     match request.link_at {
         LinkAt::Here => {
             env.extend(capture_env(&request.target, &target_dir, &capture_dir)?);
-            if zig::arch(&request.target).is_ok() && request.target != own_platform()? {
+            // The `cc` of a Mac compiles for the other kind of Mac as well.
+            if zig::arch(&request.target).is_ok() && !own_platform()?.ends_with("-apple-darwin") {
                 // The machine may have another C compiler for the Mac.
                 let is_unset = |(name, _): &(String, OsString)| std::env::var_os(name).is_none();
                 let tools = zig::c_tools(&request.target, &zig_dir)?;
