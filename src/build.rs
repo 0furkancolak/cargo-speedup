@@ -1,5 +1,6 @@
 //! `cargo speedup build` and friends: Cargo with our rustc wrapper.
 
+use crate::command_line::{asks_for_help, take_options};
 use crate::project::cargo;
 use crate::remote;
 use crate::wrapper::LOG;
@@ -10,9 +11,9 @@ use std::fs;
 use std::process::{Command, ExitStatus, Stdio};
 
 pub fn run(args: &[String]) -> Result<i32> {
-    let (remote, args) = remote::take_options(args, std::env::var(remote::HOST).ok())?;
+    let (remote, args) = take_options(args, std::env::var(remote::HOST).ok())?;
     if let Some(remote) = remote
-        && !remote::asks_for_help(&args)?
+        && !asks_for_help(&args)?
     {
         return remote::run(&remote, &args);
     }

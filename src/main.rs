@@ -3,6 +3,7 @@ mod build;
 mod candidates;
 mod capture;
 mod cli;
+mod command_line;
 mod interface;
 mod measure;
 mod project;

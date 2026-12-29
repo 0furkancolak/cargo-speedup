@@ -293,7 +293,7 @@ Birim testleri:
 | `rlib` | 2 | rustc'nin ürettiği kitaplıklarda metadata değiştirme |
 | `build`, `cli` | 5 | Seçenekler ve `--explain` çıktısı |
 | `wrapper`, `project` | 4 | Güvenli olmayan derleyici ayarlarında geri durma, gerektiğinde tam derlemeye dönme, düzenlenecek dosyanın seçimi, kabuk için tırnaklama |
-| `remote` | 9 | Uzak derlemenin seçenekleri, Cargo komutunun okunması, hangi dosyaların gönderildiği |
+| `remote`, `command_line` | 9 | Uzak derlemenin seçenekleri, Cargo komutunun okunması, hangi dosyaların gönderildiği |
 | `capture` | 7 | Link adımının kaydedilmesi ve başka bir makinede yinelenmesi |
 | `serve` | 2 | Sunucudaki Cargo komutu ve ayarları |
 

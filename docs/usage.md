@@ -293,7 +293,7 @@ The unit tests:
 | `rlib` | 2 | Changing the metadata in libraries made by rustc |
 | `build`, `cli` | 5 | Options and the output of `--explain` |
 | `wrapper`, `project` | 4 | Backing off when compiler settings are not safe, making a full build after all, choosing the file to edit, and quoting for a shell |
-| `remote` | 9 | Options of a remote build, reading the Cargo command, and which files are sent |
+| `remote`, `command_line` | 9 | Options of a remote build, reading the Cargo command, and which files are sent |
 | `capture` | 7 | Recording a link step and repeating it on another machine |
 | `serve` | 2 | The Cargo command on the server and its settings |
 
