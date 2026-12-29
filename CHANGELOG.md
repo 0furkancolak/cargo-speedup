@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - `--remote <host>`, or `CARGO_SPEEDUP_REMOTE`, compiles on another Linux or macOS machine over SSH, for `build`, `check`, `run` and `test`. This machine links and runs the programs.
 - `--link here` and `--link there` choose the machine that links, and `--run-there` runs programs and tests on the other machine.

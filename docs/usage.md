@@ -119,7 +119,7 @@ Both machines run Linux or macOS, and the project is in a Git repository.
 - **Server:** SSH access with a key, `rsync`, a C compiler (`cc`), cargo-speedup in the same version, the same Rust release, and the target of your machine (`rustup target add`). With `--run-there` the target is not needed.
 - **This machine:** `ssh`, `rsync`, `git` and, for linking, `cc`. On a Mac, `cc` comes with the Xcode command line tools.
 
-The tool installs nothing on the server. If something is missing, it stops and says how to install it: with the command for what comes from Rust, with an example for Debian and Ubuntu for `cc` and `rsync`, and with a download link for Zig. An old version of rustup may install by itself the toolchain that a project names.
+The tool installs nothing on the server. If something is missing on the server, it stops and says how to install it: with the command for what comes from Rust, with an example for Debian and Ubuntu for `cc` and `rsync`, and with a download link for Zig. An old version of rustup may install by itself the toolchain that a project names.
 
 ### SSH
 
@@ -162,6 +162,7 @@ Frameworks and Apple's own libraries need Apple's SDK, which only a Mac has. Pro
 The files of the Git checkout go to `~/.cache/cargo-speedup/` on the server, without `.git`, the target folder and what Git ignores. New files that Git does not know yet are sent too. The folder on the server can be deleted at any time when no build is running. The next build is then a full one.
 
 - If Git ignores `Cargo.lock`, it is not sent, and the server picks its own versions of the dependencies. The tool warns about this.
+- When Cargo on the server changes `Cargo.lock`, for example after you add a dependency, the change stays there. `cargo update --workspace` updates the file on your machine.
 - A build script that asks Git gets no answer. `--version` of ripgrep, for example, then lacks the commit.
 - Submodules and other repositories inside the checkout are refused with a message.
 - Everything that the build needs must be in the checkout. The server downloads crates from the registry itself.
@@ -169,8 +170,9 @@ The files of the Git checkout go to `~/.cache/cargo-speedup/` on the server, wit
 ### Limits of remote builds
 
 - Only stable Rust and the dev profile. Options such as `--release`, `--profile` and `--target` are refused.
-- `RUSTFLAGS` and `CARGO_PROFILE_*` of this machine are not passed on, and the tool warns when they are set.
+- `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_TARGET_*_RUSTFLAGS`, `CARGO_BUILD_TARGET` and `CARGO_PROFILE_*` of this machine are not passed on, and the tool warns when they are set.
 - The tool passes on no other environment variables either, and does not warn about them. Build scripts and `env!` do not see them, nor do programs and tests with `--run-there`: `RUST_LOG=debug cargo speedup run --run-there` has no effect. Programs and tests that run on this machine get its variables as usual.
+- Programs and tests that run on this machine do not get the variables that Cargo itself would set for them: those in `[env]` of `.cargo/config.toml`, and `CARGO_PKG_*`. `CARGO_MANIFEST_DIR` is set. `env!` in the code works for all of them.
 - Cargo settings outside the checkout, such as `~/.cargo/config.toml`, are not passed on.
 - `env!("CARGO_MANIFEST_DIR")` and `env!("CARGO_BIN_EXE_...")` name folders of the server in the finished program. Tests that use them to find files work with `--run-there`.
 - Doc tests do not run. Tests of a proc macro run only when both machines have the same platform. With `--run-there` both run.
@@ -276,10 +278,10 @@ Runs all tests and takes a minute or two. The network is needed only if the depe
 
 | File | Tests | What they check |
 |---|---|---|
-| `src/*.rs` | 45 unit tests | The table below |
+| `src/*.rs` | 47 unit tests | The table below |
 | `tests/build.rs` | 6 end-to-end tests | A program built with `cargo speedup build` prints the same as one built with `cargo build` |
 | `tests/end_to_end.rs` | 3 end-to-end tests | Trying settings leaves the project files alone, `apply`, and undoing it |
-| `tests/remote.rs` | 47 end-to-end tests | A remote build makes the same program as a local one, and what is missing on the server is reported. Linux and macOS only, 7 of them only on macOS |
+| `tests/remote.rs` | 52 end-to-end tests | A remote build makes the same program as a local one, and what is missing on the server is reported. Linux and macOS only, 8 of them only on macOS |
 
 The unit tests:
 
@@ -291,8 +293,8 @@ The unit tests:
 | `rlib` | 2 | Changing the metadata in libraries made by rustc |
 | `build`, `cli` | 5 | Options and the output of `--explain` |
 | `wrapper`, `project` | 4 | Backing off when compiler settings are not safe, making a full build after all, choosing the file to edit, and quoting for a shell |
-| `remote` | 8 | Options of a remote build, reading the Cargo command, and which files are sent |
-| `capture` | 6 | Recording a link step and repeating it on another machine |
+| `remote` | 9 | Options of a remote build, reading the Cargo command, and which files are sent |
+| `capture` | 7 | Recording a link step and repeating it on another machine |
 | `serve` | 2 | The Cargo command on the server and its settings |
 
 `tests/build.rs` builds a small workspace, including a proc macro, with both tools and tries the following:
