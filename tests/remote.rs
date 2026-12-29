@@ -560,6 +560,12 @@ fn rustc_sysroot() -> String {
     sysroot.trim_end().to_string()
 }
 
+/// Where this machine has the program.
+fn path_of(program: &str) -> String {
+    let found = ran(Command::new("sh").args(["-c", &format!("command -v {program}")]));
+    found.stdout.trim_end().to_string()
+}
+
 fn write_script(file: &Path, text: &str) {
     use std::os::unix::fs::PermissionsExt;
     let _ = fs::remove_file(file); // it may be a link to the real program
@@ -1034,10 +1040,9 @@ fn a_file_that_becomes_ignored_is_removed_from_the_server() {
     // This one is cut off when the files are there, but the client does not
     // know it.
     client.write("late/.env", "secret");
-    let real = Command::new("sh").args(["-c", "command -v rsync"]).output();
-    let real = String::from_utf8(real.unwrap().stdout).unwrap();
     let rsync = client.dir.join("bin/rsync");
-    write_script(&rsync, &format!("'{}' \"$@\"\nexit 12\n", real.trim_end()));
+    let real = path_of("rsync");
+    write_script(&rsync, &format!("'{real}' \"$@\"\nexit 12\n"));
     assert_eq!(client.remote(&["build"]).code, Some(1));
     fs::remove_file(rsync).unwrap();
     assert!(source.join("late/.env").exists());
@@ -1272,6 +1277,16 @@ fn recovers_from_missing_symbols(name: &str, command: &[&str]) -> Ran {
     client.write(
         "mid/src/lib.rs",
         "pub fn mid() -> String { low::part::G(3u16).show() }\n",
+    );
+    // Speaks another language when nobody asks for English.
+    write_script(
+        &client.dir.join("bin/cc"),
+        &format!(
+            "if [ \"$LC_ALL\" = C ]; then exec '{0}' \"$@\"; fi\n\
+             '{0}' \"$@\" 2> /dev/null && exit\n\
+             echo 'cc: nicht definierter Verweis' >&2; exit 1\n",
+            path_of("cc")
+        ),
     );
     let command = [command, &["--link", "here"]].concat();
     let first = client.remote(&command);
@@ -1612,6 +1627,29 @@ fn main() {
         "extern \"C\" { fn seven() -> i32; }\n\
          fn main() { println!(\"{} {}\", mid::mid(), unsafe { seven() }); }\n\
          #[test] fn passes() {}\n",
+    );
+}
+
+/// Programs that use the library look for it at the path that is in it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_library_linked_here_names_its_own_path() {
+    let client = Client::new("install name, with a comma");
+    let manifest = fs::read_to_string(client.root().join("other/Cargo.toml")).unwrap();
+    client.write(
+        "other/Cargo.toml",
+        &format!("{manifest}[lib]\ncrate-type = [\"cdylib\"]\n"),
+    );
+    client.write("other/src/lib.rs", "");
+    client.build(&["--link", "here", "-p", "other", "--lib"]);
+    let library = client.product("libother.dylib");
+    let named = ran(Command::new("otool").arg("-D").arg(&library));
+    let library = library.canonicalize().unwrap();
+    assert_eq!(
+        named.stdout.lines().last(),
+        library.to_str(),
+        "{}",
+        named.log
     );
 }
 

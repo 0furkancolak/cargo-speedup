@@ -104,10 +104,13 @@ pub fn record(args: &[String], dir: &Path) -> Result<()> {
     let out = Path::new(output_of(&args).context("the linker got no -o")?);
     let id = link_id(out)?;
     let folders = search_folders(&args);
+    let uses_linker_of_rust = args.iter().any(|a| is_linker_of_rust(a));
     let mut entries = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
-        if arg == "-o" {
+        if uses_linker_of_rust && (is_linker_of_rust(arg) || arg == "-fuse-ld=lld") {
+            // It is in another folder on the other machine, which has its own linker.
+        } else if arg == "-o" {
             rest.next();
             entries.extend([json!({"arg": arg}), json!({"output": true})]);
         } else if arg == "-L" {
@@ -131,6 +134,13 @@ pub fn record(args: &[String], dir: &Path) -> Result<()> {
     fs::write(&part, Json::from(entries).to_string())?;
     fs::rename(part, links.join(format!("{id}.json")))?;
     fs::write(out, format!("{MARKER}{id}")).with_context(|| out.display().to_string())
+}
+
+/// If the option names the folder with the linker that comes with Rust, which
+/// rustc chooses by itself on x86-64 Linux.
+fn is_linker_of_rust(arg: &str) -> bool {
+    let folder = arg.strip_prefix("-B").map(Path::new);
+    folder.is_some_and(|folder| folder.ends_with("gcc-ld"))
 }
 
 /// Names a link after its output. Cargo may give variants of a program the same
@@ -204,7 +214,18 @@ pub fn replay(dir: &Path, id: &str, out: &Path) -> Result<Linked> {
     // shortcut: the arguments go on the command line; use a response file if
     // a link ever outgrows the system's limit.
     let mut cc = Command::new("cc");
-    for entry in read_record(&dir.join("links").join(format!("{id}.json")))? {
+    // As rustc does: we look for English messages in the output.
+    cc.env("LC_ALL", "C");
+    let entries = read_record(&dir.join("links").join(format!("{id}.json")))?;
+    let has_arg = |wanted: fn(&str) -> bool| {
+        let mut args = entries.iter().filter_map(|entry| entry["arg"].as_str());
+        args.any(wanted)
+    };
+    if has_arg(|a| a == "-dynamiclib") && !has_arg(|a| a.contains("install_name")) {
+        // Otherwise the library would name `part` as the place to find it.
+        cc.args(["-Xlinker", "-install_name", "-Xlinker"]).arg(out);
+    }
+    for entry in &entries {
         if let Some(arg) = entry["arg"].as_str() {
             cc.arg(arg);
         } else if let Some(input) = entry["input"].as_str() {
@@ -341,6 +362,29 @@ mod tests {
                 json!({"input": stored("-list"), "prefix": "-Wl,"}),
             ]
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_linker_of_rust_there_is_not_recorded() {
+        let dir = scratch("rust-lld");
+        let capture = dir.join("capture");
+        let recorded = |options: &[&str]| {
+            let mut args = vec!["-o".to_string(), text(&dir.join("app"))];
+            args.extend(options.iter().map(|option| option.to_string()));
+            record(&args, &capture).unwrap();
+            let entries = entries(&capture, &dir.join("app")).split_off(2);
+            let args = entries
+                .iter()
+                .map(|e| e["arg"].as_str().unwrap().to_string());
+            args.collect::<Vec<_>>()
+        };
+        let folder = "-B/rust/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld";
+        assert_eq!(recorded(&["-fuse-ld=lld", folder, "-m64"]), ["-m64"]);
+        // The choice of the project.
+        let own = ["-fuse-ld=lld", "-B/opt/tools"];
+        assert_eq!(recorded(&own), own);
+        assert_eq!(recorded(&["-fuse-ld=mold", folder]), ["-fuse-ld=mold"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
