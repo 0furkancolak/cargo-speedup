@@ -430,8 +430,16 @@ impl Client {
             "CARGO_TARGET_DIR",
             "CARGO_SPEEDUP_REMOTE",
             "RUSTUP_TOOLCHAIN",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
         ] {
             command.env_remove(name);
+        }
+        // Each of them brings a warning that is not part of the test.
+        for (name, _) in std::env::vars_os() {
+            if name.as_encoded_bytes().starts_with(b"CARGO_PROFILE_") {
+                command.env_remove(name);
+            }
         }
         command
     }
