@@ -589,9 +589,15 @@ fn warn_about_unsent_settings(checkout: &Checkout) {
 /// The variables among `names` that change what Cargo builds.
 fn unsent_variables(names: impl Iterator<Item = OsString>) -> Vec<String> {
     let changes_the_build = |name: &String| {
-        name == "RUSTFLAGS"
-            || name == "CARGO_ENCODED_RUSTFLAGS"
-            || name.starts_with("CARGO_PROFILE_")
+        let is_global = [
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_BUILD_TARGET",
+        ]
+        .contains(&name.as_str());
+        let is_for_a_target = name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS");
+        is_global || is_for_a_target || name.starts_with("CARGO_PROFILE_")
     };
     let names = names.filter_map(|name| name.into_string().ok());
     let mut found: Vec<_> = names.filter(changes_the_build).collect();
@@ -703,7 +709,7 @@ impl Excluded {
 
     fn patterns(&self) -> Vec<u8> {
         // Git never lists its own folders, not even one in a subfolder.
-        let mut patterns = b".git\n".to_vec();
+        let mut patterns = b".git\0".to_vec();
         for path in &self.paths {
             patterns.extend(exclude_pattern(path));
         }
@@ -807,28 +813,29 @@ fn refuse_inner_repositories(root: &Path) -> Result<()> {
     let tracked = entries(&tracked).find(|entry| entry.starts_with(b"160000 "));
     if let Some(inner) = untracked.or(tracked) {
         bail!(
-            "remote builds do not support a Git repository inside another one: {}",
+            "remote builds do not support a Git repository inside another one: {}\n\
+             If the build does not need it, let Git ignore that folder. \
+             Or use `--remote=` to build here",
             String::from_utf8_lossy(inner)
         );
     }
     Ok(())
 }
 
-/// One line of an rsync exclude list that matches just this path.
+/// One entry of an rsync exclude list, with a zero byte at its end, that
+/// matches just this path.
 fn exclude_pattern(path: &[u8]) -> Vec<u8> {
-    let is_wildcard = |byte: &u8| b"*?[\n\r".contains(byte);
+    let is_wildcard = |byte: &u8| b"*?[".contains(byte);
     // rsync only reads a backslash as an escape next to a wildcard.
     let needs_escapes = path.iter().any(is_wildcard);
     let mut pattern = b"/".to_vec();
     for byte in path {
         match byte {
-            // The list has no way to write these; `?` matches any character.
-            b'\n' | b'\r' => pattern.push(b'?'),
             b'*' | b'?' | b'[' | b'\\' if needs_escapes => pattern.extend([b'\\', *byte]),
             _ => pattern.push(*byte),
         }
     }
-    pattern.push(b'\n');
+    pattern.push(0);
     pattern
 }
 
@@ -936,7 +943,7 @@ impl Server<'_> {
         // files in it that a build script wrote there.
         rsync
             .args(["-rlpz", "--checksum", "--force"])
-            .args(["--exclude", "/.git", "--exclude-from"])
+            .args(["--exclude", "/.git", "--from0", "--exclude-from"])
             .arg(&exclude_list)
             .arg(from)
             .arg(format!("{}:{source}/", self.host));
@@ -1427,12 +1434,20 @@ mod tests {
             "CARGO_PROFILE_DEV_DEBUG",
             "CARGO_HOME",
             "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_TARGET_DIR",
+            "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS",
+            "CARGO_BUILD_TARGET",
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_BUILD_JOBS",
         ];
         assert_eq!(
             unsent_variables(set.map(OsString::from).into_iter()),
             [
+                "CARGO_BUILD_RUSTFLAGS",
+                "CARGO_BUILD_TARGET",
                 "CARGO_ENCODED_RUSTFLAGS",
                 "CARGO_PROFILE_DEV_DEBUG",
+                "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS",
                 "RUSTFLAGS"
             ]
         );
@@ -1494,9 +1509,10 @@ mod tests {
     #[test]
     fn exclude_patterns_match_only_their_path() {
         let pattern = |path: &str| String::from_utf8(exclude_pattern(path.as_bytes())).unwrap();
-        assert_eq!(pattern("a b/.env"), "/a b/.env\n");
-        assert_eq!(pattern(r"a\b"), "/a\\b\n");
-        assert_eq!(pattern(r"a\b*?[c]"), "/a\\\\b\\*\\?\\[c]\n");
-        assert_eq!(pattern("a\n[\r"), "/a?\\[?\n");
+        assert_eq!(pattern("a b/.env"), "/a b/.env\0");
+        assert_eq!(pattern(r"a\b"), "/a\\b\0");
+        assert_eq!(pattern(r"a\b*?[c]"), "/a\\\\b\\*\\?\\[c]\0");
+        assert_eq!(pattern("a\n[\r"), "/a\n\\[\r\0");
+        assert_eq!(pattern("a\\\r"), "/a\\\r\0");
     }
 }

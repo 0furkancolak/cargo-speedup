@@ -487,6 +487,8 @@ impl Client {
             "RUSTUP_TOOLCHAIN",
             "RUSTFLAGS",
             "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_BUILD_TARGET",
         ] {
             command.env_remove(name);
         }
@@ -619,7 +621,10 @@ fn same_size_edit_in_the_same_second_is_seen() {
 fn ignored_and_deleted_files_are_not_on_the_server() {
     let client = Client::new("ignored");
     // The target folder is not in here: it must stay at home all the same.
-    client.write(".gitignore", ".env\n*.secret\n/private/\n");
+    client.write(
+        ".gitignore",
+        ".env\n*.secret\n/private/\nIcon[\r]\n/vendor/\n",
+    );
     let ignored = [
         ".env",
         "low/.env",
@@ -630,6 +635,7 @@ fn ignored_and_deleted_files_are_not_on_the_server() {
         "back\\slash*.secret",
         "two\nlines.secret",
         "ends with a return\r.secret",
+        "Icon\r",
         // On macOS, Git would list this name with the accent composed.
         "e\u{301}.secret",
     ];
@@ -637,17 +643,22 @@ fn ignored_and_deleted_files_are_not_on_the_server() {
         client.write(file, "secret");
     }
     client.write("untracked/plain", "");
+    client.write("Icons/f", "");
     client.write("low/src/part2.rs", "");
+    // Refused as long as Git does not ignore it.
+    client.git(&["init", "-q", "vendor/nested"]);
+    client.write("vendor/nested/key", "secret");
     client.git(&["add", "low"]);
     client.build(&["--link", "here"]);
     let source = client.server_source();
     for file in ignored {
         assert!(!source.join(file).exists(), "{file:?}");
     }
-    for folder in [".git", "target"] {
+    for folder in [".git", "target", "vendor"] {
         assert!(!source.join(folder).exists(), "{folder}");
     }
     assert!(source.join("untracked/plain").exists());
+    assert!(source.join("Icons/f").exists());
     assert!(source.join("low/src/part2.rs").exists());
 
     fs::remove_file(client.root().join("low/src/part2.rs")).unwrap();
@@ -668,6 +679,7 @@ fn repositories_inside_the_repository_are_refused() {
     client.write("vendor/nested/.gitignore", ".env\n");
     client.git(&["init", "-q", "vendor/nested"]);
     refused("vendor/nested/");
+    refused("let Git ignore that folder");
 
     // Added like a file, which Git allows with a warning.
     let commit = [
