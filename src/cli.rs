@@ -81,11 +81,7 @@ pub enum Action {
     Build(Vec<String>),
     Print(String),
     // Run by the client of a remote build, not by people: not in the help.
-    RemoteCheck {
-        dir: PathBuf,
-        cwd: PathBuf,
-        target: String,
-    },
+    RemoteCheck(RemoteCheck),
     RemoteBuild(RemoteBuild),
     /// Reads the names of the files on stdin.
     RemoteForget {
@@ -110,6 +106,17 @@ impl LinkAt {
             v => bail!("cannot link `{v}`: use here or there"),
         })
     }
+}
+
+#[derive(Debug)]
+pub struct RemoteCheck {
+    /// The project folder, with the source in `src`.
+    pub dir: PathBuf,
+    /// Where the client runs the command, relative to `src`.
+    pub cwd: PathBuf,
+    pub target: String,
+    /// Also look for what links macOS programs on another platform.
+    pub zig: bool,
 }
 
 #[derive(Debug)]
@@ -245,23 +252,25 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Action> {
 }
 
 fn remote_check(mut args: impl Iterator<Item = String>) -> Result<Action> {
-    let (mut dir, mut cwd, mut target) = (None, PathBuf::new(), None);
+    let (mut dir, mut cwd, mut target, mut zig) = (None, PathBuf::new(), None, false);
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--dir" => dir = Some(value()?.into()),
             "--cwd" => cwd = value()?.into(),
+            "--zig" => zig = true,
             other if other.starts_with('-') || target.is_some() => {
                 bail!("unknown option `{other}` for `remote-check`")
             }
             _ => target = Some(arg),
         }
     }
-    Ok(Action::RemoteCheck {
+    Ok(Action::RemoteCheck(RemoteCheck {
         dir: dir.context("`remote-check` needs --dir")?,
         cwd,
         target: target.context("`remote-check` needs a target")?,
-    })
+        zig,
+    }))
 }
 
 fn remote_build(mut args: impl Iterator<Item = String>) -> Result<Action> {

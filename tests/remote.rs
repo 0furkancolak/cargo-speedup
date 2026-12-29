@@ -1375,3 +1375,190 @@ fn tests_of_a_proc_macro_run_only_on_the_same_platform() {
         .filter(|l| l.contains("were not run: mid"));
     assert_eq!(not_run.count(), 1, "{}", other.log);
 }
+
+/// Lets `rustc` in this folder name another platform as its own.
+fn write_rustc_of(platform: &str, folder: &Path) {
+    let real = format!("'{}/bin/rustc'", rustc_sysroot());
+    write_script(
+        &folder.join("rustc"),
+        &format!(
+            "if [ \"$*\" = -vV ]; then {real} -vV | sed 's/^host: .*/host: {platform}/'\n\
+             else exec {real} \"$@\"; fi\n"
+        ),
+    );
+}
+
+#[test]
+fn link_there_is_only_for_mac_programs_on_another_platform() {
+    let client = Client::new("zig-for-linux");
+    write_rustc_of("x86_64-unknown-linux-gnu", &client.dir.join("bin"));
+    let answer = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "host": "another",
+        "release": rustc_field("release: "),
+        "commit": rustc_field("commit-hash: "),
+        "has_target": true,
+        "has_cc": true,
+    });
+    write_script(
+        &client.server_home().join(".cargo/bin/cargo-speedup"),
+        &format!("echo '{answer}'\n"),
+    );
+    let built = client.remote(&["build", "--link", "there"]);
+    assert_eq!(built.code, Some(1), "{}", built.log);
+    assert!(
+        built.log.contains("only for macOS programs"),
+        "{}",
+        built.log
+    );
+    assert!(!client.commands().contains("remote-build"));
+}
+
+/// A Mac client and a build machine that says it is a Linux one. `link` is what
+/// `cargo-zigbuild` does there for a link, after it has written down its arguments.
+#[cfg(target_os = "macos")]
+fn client_with_zig(name: &str, link: &str) -> Client {
+    let client = Client::new(name);
+    let programs = client.server_home().join(".cargo/bin");
+    write_rustc_of("x86_64-unknown-linux-gnu", &programs);
+    write_script(
+        &programs.join("cargo-zigbuild"),
+        &format!(
+            "echo \"$*\" >> '{}'\n\
+             [ \"$1\" = zig ] && [ \"$3\" = -- ] || exit 9\n\
+             tool=$2; shift 3\n\
+             if [ \"$1\" = -target ]; then shift 2; fi\n\
+             case \"$tool $*\" in *' -o '*) {link};; esac\n\
+             exec \"$tool\" \"$@\"\n",
+            client.dir.join("zig").display()
+        ),
+    );
+    client
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn link_there_uses_zig_for_a_mac_program() {
+    // Every path has a space.
+    let client = client_with_zig("zig there", ":");
+    client.write("app/src/seven.c", "int seven(void) { return 7; }\n");
+    client.write(
+        "app/build.rs",
+        r#"use std::process::Command;
+fn main() {
+    let target = std::env::var("TARGET").unwrap().replace('-', "_");
+    let tool = |name: &str| Command::new(std::env::var_os(format!("{name}_{target}")).unwrap());
+    let out = std::env::var("OUT_DIR").unwrap();
+    for compiler in ["CC", "CXX"] {
+        let object = format!("{out}/{compiler}.o");
+        let done = tool(compiler).args(["-c", "src/seven.c", "-o", &object]).status();
+        assert!(done.unwrap().success());
+    }
+    let (archive, object) = (format!("{out}/libseven.a"), format!("{out}/CC.o"));
+    assert!(tool("AR").args(["crs", &archive, &object]).status().unwrap().success());
+    println!("cargo:rustc-link-search=native={out}");
+    println!("cargo:rustc-link-lib=static=seven");
+}
+"#,
+    );
+    client.write(
+        "app/src/main.rs",
+        "extern \"C\" { fn seven() -> i32; }\n\
+         fn main() { println!(\"{} {}\", mid::mid(), unsafe { seven() }); }\n\
+         #[test] fn passes() {}\n",
+    );
+    // Cargo gives this to rustc and to build scripts, not to us.
+    client.write(
+        ".cargo/config.toml",
+        "[env]\nMACOSX_DEPLOYMENT_TARGET = \"12.3\"\n",
+    );
+
+    let run = client.remote(&["run", "--link", "there", "-p", "app"]);
+    assert_eq!(run.code, Some(0), "{}", run.log);
+    assert_eq!(run.stdout, "7 7\n");
+
+    let zig = fs::read_to_string(client.dir.join("zig")).unwrap();
+    let arch = client.target.split('-').next().unwrap();
+    for tool in ["cc", "c++"] {
+        let expected = format!("zig {tool} -- -target {arch}-macos.12.3-none ");
+        assert!(zig.contains(&expected), "{expected} in {zig}");
+    }
+    assert!(zig.contains("zig ar -- crs "), "{zig}");
+    // The build script is linked with the `cc` of the build machine.
+    let for_the_mac = format!("/target/{}/debug/", client.target);
+    for call in zig.lines().filter(|l| l.contains("-target ")) {
+        assert!(call.contains(&for_the_mac), "{call}");
+    }
+    let project = client.server_source();
+    assert!(!project.with_file_name("capture").exists());
+    let captured_here = "target/cargo-speedup-remote/capture";
+    assert!(!client.root().join(captured_here).exists());
+
+    let test = client.remote(&["test", "--link", "there", "-p", "app"]);
+    assert_eq!(test.code, Some(0), "{}", test.log);
+    assert!(test.stdout.contains("passes ... ok"), "{}", test.stdout);
+    let check = client.remote(&["check", "--link", "there"]);
+    assert_eq!(check.code, Some(0), "{}", check.log);
+
+    fs::remove_file(client.root().join(".cargo/config.toml")).unwrap();
+    client.build(&["--link", "there"]);
+    let zig = fs::read_to_string(client.dir.join("zig")).unwrap();
+    let default = if arch == "aarch64" { "11.0" } else { "10.12" };
+    let expected = format!("-target {arch}-macos.{default}-none ");
+    assert!(zig.contains(&expected), "{expected} in {zig}");
+
+    // Other builds do not ask for Zig.
+    fs::remove_file(client.dir.join("commands")).unwrap();
+    client.build(&[]);
+    assert!(!client.commands().contains("--zig"));
+    assert_eq!(output_of(&client.product("app")), "7 7\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn link_there_without_zig_is_reported() {
+    let client = client_with_zig("zig-missing", ":");
+    // As when Zig itself is missing.
+    write_script(
+        &client.server_home().join(".cargo/bin/cargo-zigbuild"),
+        "exit 1\n",
+    );
+    let built = client.remote(&["build", "--link", "there"]);
+    assert_eq!(built.code, Some(1), "{}", built.log);
+    let install = format!("ssh {HOST} cargo install --locked cargo-zigbuild\n");
+    assert!(built.log.contains(&install), "{}", built.log);
+    let download = "https://ziglang.org/download/";
+    assert!(built.log.contains(download), "{}", built.log);
+    assert!(!client.commands().contains("remote-build"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_missing_framework_is_explained() {
+    let hint = "Leave out `--link there`";
+    let fails_with = |name: &str, message: &str| {
+        let link = format!("echo 'error: {message}' >&2; exit 1");
+        let client = client_with_zig(name, &link);
+        let built = client.remote(&["build", "--link", "there"]);
+        assert_eq!(built.code, Some(101), "{}", built.log);
+        assert!(built.log.contains(message), "{}", built.log);
+        built.log
+    };
+    for (name, message) in [
+        (
+            "zig-framework",
+            "unable to find system framework \"CoreFoundation\". searched paths: none",
+        ),
+        (
+            "zig-library",
+            "unable to find dynamic system library \"objc\" using strategy paths_first. \
+             searched paths:",
+        ),
+    ] {
+        let log = fails_with(name, message);
+        assert!(log.contains("Apple's SDK"), "{log}");
+        assert!(log.contains(hint), "{log}");
+    }
+    let log = fails_with("zig-other-error", "undefined symbol: _name");
+    assert!(!log.contains(hint), "{log}");
+}

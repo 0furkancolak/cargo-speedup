@@ -1,9 +1,9 @@
 //! The build machine's side of a remote build. The client runs these commands
 //! over SSH and reads the last line of stdout; people read stderr.
 
-use crate::cli::{LinkAt, RemoteBuild};
+use crate::cli::{LinkAt, RemoteBuild, RemoteCheck};
 use crate::project::{canonical, path_from, stdout};
-use crate::{build, capture, wrapper};
+use crate::{build, capture, wrapper, zig};
 use anyhow::{Context, Result};
 use serde_json::{Value as Json, json};
 use std::ffi::OsString;
@@ -18,16 +18,16 @@ const NO_INSTALL: (&str, &str) = ("RUSTUP_AUTO_INSTALL", "0");
 /// Messages for this program on stdout, errors and warnings for people on stderr.
 const MESSAGE_FORMAT: &str = "--message-format=json-render-diagnostics";
 
-/// Reports which Rust the project in `dir` gets here, and what else is there.
-/// `cwd` is the folder below the source that the client works in.
-pub fn check(dir: &Path, cwd: &Path, target: &str) -> Result<()> {
-    enter_source(dir, cwd)?;
+/// Reports which Rust the project gets here, and what else is there.
+pub fn check(request: &RemoteCheck) -> Result<()> {
+    enter_source(&request.dir, &request.cwd)?;
     // Without the project's toolchain, the client asks for another one.
     let version = stdout(rustc().arg("-vV")).unwrap_or_default();
     let field = |name: &str| version.lines().find_map(|l| l.strip_prefix(name));
+    let target = &request.target;
     let target_libs = stdout(rustc().args(["--print", "target-libdir", "--target", target]));
     let cc = Command::new("cc").arg("--version").output();
-    let answer = json!({
+    let mut answer = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "host": field("host: "),
         "release": field("release: "),
@@ -35,6 +35,9 @@ pub fn check(dir: &Path, cwd: &Path, target: &str) -> Result<()> {
         "has_target": target_libs.is_ok_and(|d| Path::new(d.trim()).is_dir()),
         "has_cc": cc.is_ok_and(|c| c.status.success()),
     });
+    if request.zig {
+        answer["has_zig"] = zig::is_installed().into();
+    }
     println!("{answer}");
     Ok(())
 }
@@ -55,8 +58,12 @@ pub fn build(request: &RemoteBuild) -> Result<()> {
             target_dir.clone().into(),
         ),
     ];
-    if request.link_at == LinkAt::Here {
-        env.extend(capture_env(&request.target, &target_dir, &capture_dir)?);
+    match request.link_at {
+        LinkAt::Here => env.extend(capture_env(&request.target, &target_dir, &capture_dir)?),
+        LinkAt::There if request.target != own_platform()? => {
+            env.extend(zig::env(&request.target, &dir.join("zig"))?);
+        }
+        LinkAt::There => {}
     }
     if request.thaw {
         wrapper::thaw_in(&target_dir);
@@ -118,6 +125,12 @@ fn rustc() -> Command {
     let (name, value) = NO_INSTALL;
     rustc.env(name, value);
     rustc
+}
+
+fn own_platform() -> Result<String> {
+    let version = stdout(rustc().arg("-vV"))?;
+    let host = version.lines().find_map(|l| l.strip_prefix("host: "));
+    Ok(host.context("no host in rustc -vV")?.to_string())
 }
 
 /// Makes this program the linker for the client's target.

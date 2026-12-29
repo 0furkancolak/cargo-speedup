@@ -12,6 +12,7 @@ mod search;
 mod serve;
 mod settings;
 mod wrapper;
+mod zig;
 
 use anyhow::{Result, bail};
 use candidates::Candidate;
@@ -32,6 +33,9 @@ fn main() {
     if is_rustc && std::env::var_os(wrapper::LOG).is_some() {
         wrapper::main(args);
     }
+    if first == Some(Path::new(zig::COMMAND)) {
+        zig::main(&args[1..]);
+    }
     if is_link && std::env::var_os(capture::DIR).is_some() {
         capture::main(args);
     }
@@ -50,7 +54,7 @@ fn run() -> Result<()> {
         }
         Action::Build(args) => std::process::exit(build::run(&args)?),
         Action::Run(opts) => tune(&opts)?,
-        Action::RemoteCheck { dir, cwd, target } => serve::check(&dir, &cwd, &target)?,
+        Action::RemoteCheck(request) => serve::check(&request)?,
         Action::RemoteForget { dir } => serve::forget(&dir)?,
         Action::RemoteBuild(request) => serve::build(&request)?,
     }

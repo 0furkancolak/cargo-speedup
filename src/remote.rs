@@ -4,6 +4,7 @@
 use crate::capture::{self, Linked};
 use crate::cli::LinkAt;
 use crate::project::{canonical, cargo, output, path_from, stdout};
+use crate::zig;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value as Json;
 use std::collections::BTreeSet;
@@ -391,7 +392,9 @@ fn build(remote: &Remote, checkout: &Checkout, rust: &Rust, line: &CommandLine) 
     let has_same_platform = server.prepare(rust)?;
     let link_at = match remote.link_at {
         Some(LinkAt::There) if !has_same_platform => {
-            bail!("--link there is not supported yet when the two machines differ")
+            zig::arch(&rust.host)?;
+            server.require_zig(rust)?;
+            LinkAt::There
         }
         Some(wanted) => wanted,
         None if has_same_platform => LinkAt::There,
@@ -928,10 +931,10 @@ impl Server<'_> {
     /// needs besides its own platform.
     fn find_rust(&mut self, rust: &Rust, extra_target: Option<&str>) -> Result<Json> {
         let release = &rust.release;
-        let mut found = self.check(&rust.host)?;
+        let mut found = self.check(&[&rust.host])?;
         if !rust.is_same_as(&found) {
             self.toolchain = Some(release.clone());
-            found = self.check(&rust.host)?;
+            found = self.check(&[&rust.host])?;
         }
         if !rust.is_same_as(&found) {
             bail!(
@@ -983,15 +986,24 @@ impl Server<'_> {
         Ok(())
     }
 
-    fn check(&self, target: &str) -> Result<Json> {
-        let command = [
-            "remote-check",
-            "--dir",
-            &self.dir,
-            "--cwd",
-            self.cwd,
-            target,
-        ];
+    /// Makes sure that the machine can link macOS programs without being a Mac.
+    fn require_zig(&self, rust: &Rust) -> Result<()> {
+        let host = self.host;
+        if self.check(&["--zig", &rust.host])?["has_zig"] != true {
+            bail!(
+                "{host} cannot link programs for macOS yet: --link there needs cargo-zigbuild \
+                 and Zig on it. To install cargo-zigbuild:\n  \
+                 ssh {host} cargo install --locked cargo-zigbuild\n\
+                 Zig must be on the PATH there. To get it: https://ziglang.org/download/"
+            );
+        }
+        Ok(())
+    }
+
+    /// `args` are a target and options of `remote-check`.
+    fn check(&self, args: &[&str]) -> Result<Json> {
+        let folders = ["remote-check", "--dir", &self.dir, "--cwd", self.cwd];
+        let command = [&folders, args].concat();
         let answer = self.speedup(&command, Stdio::null())?;
         let (ours, theirs) = (env!("CARGO_PKG_VERSION"), &answer["version"]);
         if theirs != ours {
@@ -1229,8 +1241,8 @@ fn local_path(target_dir: &Path, product: &Json) -> Result<PathBuf> {
     Ok(target_dir.join(inside))
 }
 
-/// Makes one word of `arg` for the shell of the build machine.
-fn shell_quote(arg: &str) -> String {
+/// Makes one word of `arg` for a shell.
+pub(crate) fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', r"'\''"))
 }
 
